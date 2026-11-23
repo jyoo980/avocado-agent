@@ -10,7 +10,7 @@ from pathlib import Path
 
 from loguru import logger
 
-from tools.run_cbmc import RunCbmcResult
+from tools.run_cbmc import RUN_LOG_SUFFIX, RunCbmcResult
 
 # 0 indicates success, 10 indicates failure, 124 indicates timeout.
 _CBMC_RETURN_CODES_SUCCESS_FAILURE_TIMEOUT = frozenset({0, 10, 124})
@@ -118,10 +118,11 @@ def get_bounded_mutant_file_name(
     For a nonzero `attempt` (see `create_mutant_file`), `<index>` is followed by `-<attempt>`, as
     in `foo__mutant_bar_0-1.c`.
 
-    If the readable name would exceed the filesystem's per-component length limit, the function
-    name is replaced by a short digest of the full (stem, function) pair, and the stem is truncated
-    if needed. The name then stays bounded but is still distinct for each function, index and
-    attempt. It always contains `__<marker>_`, so it still matches the patterns that
+    If the readable name, or the name of its run log (see `tools.run_cbmc.get_run_log_path`),
+    would exceed the filesystem's per-component length limit, the function name is replaced by a
+    short digest of the full (stem, function) pair, and the stem is truncated if needed. The name
+    and its run-log name then stay bounded, and the name is still distinct for each function, index
+    and attempt. It always contains `__<marker>_`, so it still matches the patterns that
     `make clean-mutants` removes, and `is_mutant_artifact()` recognizes it.
 
     Byte lengths are measured with `os.fsencode`, which counts name bytes the way the filesystem
@@ -139,15 +140,18 @@ def get_bounded_mutant_file_name(
         str: The mutant file name (a single path component).
     """
     index_part = f"{index}-{attempt}" if attempt else str(index)
-    name = f"{stem}__{marker}_{function}_{index_part}{suffix}"
-    if len(os.fsencode(name)) <= _MAX_FILE_NAME_BYTES:
-        return name
+    # The run log of a mutant replaces its suffix by `RUN_LOG_SUFFIX`, so leave room for the longer
+    # of the two; otherwise even deleting a nonexistent run log raises `ENAMETOOLONG`.
+    suffix_bytes = max(len(os.fsencode(suffix)), len(os.fsencode(RUN_LOG_SUFFIX)))
+    name_stem = f"{stem}__{marker}_{function}_{index_part}"
+    if len(os.fsencode(name_stem)) + suffix_bytes <= _MAX_FILE_NAME_BYTES:
+        return name_stem + suffix
 
     # Too long: replace the function name with a digest of the full (stem, function) pair, so that
     # truncating the stem cannot make two distinct inputs collide.
     digest = hashlib.sha256(os.fsencode(f"{stem}\0{function}")).hexdigest()[:16]
-    tail = f"__{marker}_{digest}_{index_part}{suffix}"
-    stem_budget = max(0, _MAX_FILE_NAME_BYTES - len(os.fsencode(tail)))
+    tail_stem = f"__{marker}_{digest}_{index_part}"
+    stem_budget = max(0, _MAX_FILE_NAME_BYTES - len(os.fsencode(tail_stem)) - suffix_bytes)
     # Truncate at character boundaries so that a multibyte character is never split.
     truncated_stem = ""
     used = 0
@@ -157,7 +161,7 @@ def get_bounded_mutant_file_name(
             break
         truncated_stem += char
         used += char_bytes
-    return truncated_stem + tail
+    return truncated_stem + tail_stem + suffix
 
 
 def is_valid_mutation_candidate(run_cbmc_result: RunCbmcResult) -> bool:

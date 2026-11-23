@@ -58,6 +58,10 @@ _DISABLE_MACRO_FLAGS = [
 # 10-minute timeout.
 _DEFAULT_RUN_CBMC_TIMEOUT_SEC = 600
 
+# The suffix that replaces a source file's suffix in the name of its run log; see
+# `get_run_log_path`.
+RUN_LOG_SUFFIX = "-cbmc-runs.jsonl"
+
 # goto-cc is fast; if it hasn't finished in this many seconds, the input is almost
 # certainly pathological and should be treated as uncompilable.
 _GOTO_CC_TIMEOUT_SEC = 30
@@ -1169,7 +1173,7 @@ def get_run_log_path(file_under_verification: Path) -> Path:
     Returns:
         Path: The path `<stem>-cbmc-runs.jsonl` next to `file_under_verification`.
     """
-    return file_under_verification.with_name(f"{file_under_verification.stem}-cbmc-runs.jsonl")
+    return file_under_verification.with_name(f"{file_under_verification.stem}{RUN_LOG_SUFFIX}")
 
 
 def _log_invocation(

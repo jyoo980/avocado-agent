@@ -398,8 +398,10 @@ def generate_mutants_and_compute_score(
         if not keep_artifacts:
             # Also remove any run log left by an earlier run that kept its artifacts; this run
             # wrote none, so a log at that path would be stale and would outlive its mutant.
+            # The logs are deleted first: while a mutant source exists, no other run can create a
+            # source at its path, so no other run can have written a log at that path.
             remove_files(
-                [*paths_to_mutants, *(get_run_log_path(path) for path in paths_to_mutants)]
+                [*(get_run_log_path(path) for path in paths_to_mutants), *paths_to_mutants]
             )
 
     # Every future either stored a result above or raised (which would have propagated), so no

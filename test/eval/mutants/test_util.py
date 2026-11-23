@@ -1,5 +1,6 @@
 """Tests for `eval.mutants.util`."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ from eval.mutants.util import (
     is_mutant_artifact,
     remove_files,
 )
+from tools.run_cbmc import get_run_log_path
 
 
 def test_is_mutant_artifact() -> None:
@@ -28,6 +30,13 @@ def test_is_mutant_artifact_recognizes_bounded_names() -> None:
         get_bounded_mutant_file_name("foo", "clause_drop", "bar", 0, ".c"),
         get_bounded_mutant_file_name("s" * 240, "mutant", "f" * 200, 3, ".c", attempt=2),
     ]:
+        assert is_mutant_artifact(Path(name))
+
+
+def test_bounded_mutant_file_name_leaves_room_for_its_run_log() -> None:
+    for function in ["f" * 230, "f" * 237, "f" * 300]:
+        name = get_bounded_mutant_file_name("foo", "mutant", function, 0, ".c")
+        assert len(os.fsencode(get_run_log_path(Path(name)).name)) <= 255
         assert is_mutant_artifact(Path(name))
 
 

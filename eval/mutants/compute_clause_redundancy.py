@@ -392,10 +392,12 @@ def compute_clause_redundancy_score(
         if not keep_artifacts:
             # Also remove any run log left by an earlier run that kept its artifacts; this run
             # wrote none, so a log at that path would be stale and would outlive its mutant.
+            # The logs are deleted first: while a removed-clause source exists, no other run can
+            # create a source at its path, so no other run can have written a log at that path.
             remove_files(
                 [
-                    *paths_to_removed_clauses,
                     *(get_run_log_path(path) for path in paths_to_removed_clauses),
+                    *paths_to_removed_clauses,
                 ]
             )
 
