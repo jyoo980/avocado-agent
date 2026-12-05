@@ -424,9 +424,17 @@ def main() -> None:
             f"and are recorded as unverified without a session: {', '.join(not_in_build)}"
         )
         call_graph = _without_functions(call_graph, not_in_build)
+        # On resume, an earlier run might have recorded a function as verified when that build
+        # still contained it. Its last outcome must be superseded, or the final tally would count
+        # it as verified.
+        last_outcomes = _read_function_outcomes(log_path) if args.resume_from else {}
         for function in not_in_build:
-            if function not in already_done:
-                _append_jsonl(log_path, _not_in_build_result(function).to_record())
+            if last_outcomes.get(function) != GroundTruthVerificationResult.UNVERIFIED:
+                if not _append_jsonl(log_path, _not_in_build_result(function).to_record()):
+                    logger.error(
+                        f"Could not record {function} as unverified in {log_path}; the log's "
+                        f"last outcome for it is stale ({last_outcomes.get(function)})"
+                    )
                 already_done.add(function)
 
     num_functions = len(functions)
@@ -615,9 +623,11 @@ def _finalize_run(
         not_in_build (list[str] | None): Functions that are not in the compiled program. They
             are part of `functions` and count as unverified; the summary names them.
     """
-    verified_set = _verified_functions(log_path)
+    # A function not in the build is unverified even if the log's last record for it, from a run
+    # whose build still contained it, says otherwise.
+    verified_set = _verified_functions(log_path) - set(not_in_build or ())
     verified = sum(1 for function in functions if function in verified_set)
-    vacuous_set = _vacuous_functions(log_path)
+    vacuous_set = _vacuous_functions(log_path) & verified_set
     vacuous = [function for function in functions if function in vacuous_set]
     done = [function for function in functions if function not in remaining]
     assuming = _verified_assuming_unverified_callees(
@@ -2251,12 +2261,15 @@ def _outcome_for(claude: ClaudeRun, cbmc: RunCbmcResult) -> GroundTruthVerificat
     return GroundTruthVerificationResult.UNVERIFIED
 
 
-def _append_jsonl(path: Path, record: dict) -> None:
+def _append_jsonl(path: Path, record: dict) -> bool:
     """Append one record to a JSON Lines file.
 
     Args:
         path (Path): The JSONL file to append to.
         record (dict): The JSON-serializable record to write.
+
+    Returns:
+        bool: True if the record was written, False if writing it failed.
     """
     with _RUN_LOG_LOCK:
         try:
@@ -2264,7 +2277,8 @@ def _append_jsonl(path: Path, record: dict) -> None:
                 log_file.write(json.dumps(record) + "\n")
         except OSError:
             # Never let logging errors crash the tool.
-            pass
+            return False
+    return True
 
 
 def _log_summary(results: list[FunctionVerificationResult], log_path: Path) -> None:
