@@ -180,10 +180,11 @@ session.
 4. **New names carry the reserved prefix.** Every name that a new top-level item introduces must
    start with `AVOCADO_SPEC_` (macros) or `avocado_spec_` (functions, variables, types) and must
    not already be defined in the file. That includes each declarator, `struct`/`union`/`enum` tag
-   and enumerator, in every preprocessor branch. Do not define a new function twice unless the
-   definitions are in different branches of one conditional. Do not add definitions of unprefixed names, `#undef`, `#pragma` or
-   `#include`. A new `#if`/`#ifdef`
-   block is allowed only if everything inside it is new and prefixed.
+   and enumerator, in every preprocessor branch except the never-compiled first branch of an
+   `#if 0`. Do not define a new function twice unless the definitions are in different branches
+   of one conditional. Do not add definitions of unprefixed names, `#undef`, `#pragma` or
+   `#include`. A new `#if`/`#ifdef` block is allowed only if everything inside it is new and
+   prefixed.
    *Why:* a prefixed addition cannot redefine or switch off existing code. An unprefixed one can:
    a `#define` can change which branch of an `#if` is compiled, a body for `malloc` replaces the
    model every other function is verified against, and `#pragma CPROVER check disable` turns off

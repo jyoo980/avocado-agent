@@ -13,7 +13,10 @@ A session's job is to add specifications. `check_edits` compares the session's f
    started (once, unless it is defined per preprocessor branch).
 4. New names carry the reserved prefix and do not already exist in the file. That holds for
    every name a new item introduces, in every branch of its conditionals: each declarator, tag
-   and enumerator of a declaration, and each header of a definition. No new function is defined
+   and enumerator of a declaration, each header of a definition and each tag or enumerator its
+   return type defines, and each macro that a `#define` inside an item names. The dead first
+   branch of an `#if 0` is exempt: it is never compiled, so its names cannot clash with
+   anything (rule 5 still applies to it). No new function is defined
    twice where both definitions are compiled together. No new `#undef`, `#pragma` or
    `#include`, and a new `#if` block may enclose only new items.
 5. No `__CPROVER_assume` in new text.
@@ -107,6 +110,44 @@ _CONDITIONAL_CONTINUATIONS = _CONDITIONAL_BRANCHES | {"endif"}
 # The directives whose second word is a name they introduce or remove.
 _NAMING_DIRECTIVES = frozenset({"define", "undef"})
 _AGGREGATE_KEYWORDS = frozenset({"struct", "union", "enum"})
+# Type qualifiers, which can follow the `*` of a pointer declarator.
+_QUALIFIER_KEYWORDS = frozenset(
+    {"const", "volatile", "restrict", "__restrict", "__restrict__", "_Atomic"}
+)
+# Declaration specifiers that are not type specifiers: storage classes, function specifiers and
+# qualifiers.
+_SPECIFIER_KEYWORDS = _QUALIFIER_KEYWORDS | {
+    "typedef",
+    "extern",
+    "static",
+    "auto",
+    "register",
+    "_Thread_local",
+    "__thread",
+    "inline",
+    "__inline",
+    "__inline__",
+    "_Noreturn",
+}
+# Keywords that cannot be a name, in a declarator or as a type name.
+_TYPE_KEYWORDS = (
+    _SPECIFIER_KEYWORDS
+    | _AGGREGATE_KEYWORDS
+    | {
+        "void",
+        "char",
+        "short",
+        "int",
+        "long",
+        "float",
+        "double",
+        "signed",
+        "unsigned",
+        "_Bool",
+        "_Complex",
+        "__int128",
+    }
+)
 # Keywords followed by a parenthesized group that is neither a parameter list nor a declarator:
 # attributes, alignment specifiers, and asm labels, which can follow a declarator.
 _ATTRIBUTE_KEYWORDS = frozenset(
@@ -287,13 +328,17 @@ class _Item:
         body_names (tuple[str | None, ...]): For a function, the name that the header before
             each of `body_offsets` defines, in the same order. Branches of a conditional can give
             one body different names. Empty for every other kind.
+        header_starts (tuple[int, ...]): For a function, the index among `tokens` of the first
+            token of the header before each of `body_offsets`, in the same order. Empty for
+            every other kind.
         names (tuple[_Name, ...]): Every name the item introduces, each once, in source order.
             For a function, the name that each header defines, such as `f` and `g` for
-            `#ifdef X` / `int f(int a) {` / `#else` / `int g(int a) {` / `#endif`. For a
-            declaration, the name of each declarator, and each tag and enumerator that it
-            defines, in every combination of the branches of its conditionals: `int a, b;`
-            introduces `a` and `b`, and `enum e { RED };` introduces `e` and `RED`. For a
-            `#define` or `#undef`, the macro.
+            `#ifdef X` / `int f(int a) {` / `#else` / `int g(int a) {` / `#endif`, and each tag
+            and enumerator that a header's return type defines. For a declaration, the name of
+            each declarator, and each tag and enumerator that it defines, in every combination
+            of the branches of its conditionals: `int a, b;` introduces `a` and `b`, and
+            `enum e { RED };` introduces `e` and `RED`. For a `#define` or `#undef`, the macro;
+            a `#define` or `#undef` inside a function or a declaration introduces its macro too.
         unnamed (bool): True if some header or declarator of the item, in some combination of
             the branches of its conditionals, introduces a name that cannot be told, so that
             `names` can be incomplete.
@@ -307,6 +352,7 @@ class _Item:
     end: int
     body_offsets: tuple[int, ...] = ()
     body_names: tuple[str | None, ...] = ()
+    header_starts: tuple[int, ...] = ()
     names: tuple[_Name, ...] = ()
     unnamed: bool = False
 
@@ -320,16 +366,16 @@ class _Item:
         """The directive's keyword (`define`, `if`, ...), or "" for other items."""
         return _directive_keyword(self.tokens[0]) if self.kind == "directive" else ""
 
-    def introduces(self, name: str) -> bool:
-        """Return True if the item introduces the given name.
+    def defines(self, function: str) -> bool:
+        """Return True if the item is a function definition with a header that names `function`.
 
         Args:
-            name (str): A name, such as `swap`.
+            function (str): A function name, such as `swap`.
 
         Returns:
-            bool: True if `name` is among `names`.
+            bool: True if `function` is among `body_names`.
         """
-        return any(introduced.text == name for introduced in self.names)
+        return self.kind == "function" and function in self.body_names
 
     def describe(self, name: str | None = None) -> str:
         """Return a short description of the item, or of one name it introduces, for a message.
@@ -341,8 +387,13 @@ class _Item:
             str: For example `function swap`, `macro CAP` or `the declaration of table`.
         """
         name = name or self.name
-        if self.kind == "function" and name:
+        if name and self.defines(name):
             return f"function {name}"
+        if self.kind != "directive" and any(
+            introduced.text == name and self.tokens[introduced.index].startswith("#")
+            for introduced in self.names
+        ):
+            return f"macro {name}"
         if self.kind == "directive":
             if self.directive == "define" and name:
                 return f"macro {name}"
@@ -454,9 +505,7 @@ def merge_copy(
         return canonical, MergeReport(
             False, f"the session copy breaks {len(rendered)} edit rule(s)", violations=rendered
         )
-    if not any(
-        item.kind == "function" and item.introduces(function) for item in mine.snapshot.items
-    ):
+    if not any(item.defines(function) for item in mine.snapshot.items):
         return canonical, MergeReport(
             False,
             f"{function} could not be found as a function definition in the session copy, so its "
@@ -577,7 +626,7 @@ def merge_copy(
                         (item, name.text)
                         for item in items
                         for name in item.names
-                        if _clashes(item, their_by_name.get(name.text))
+                        if _clashes(item, name.text, their_by_name.get(name.text))
                     ),
                     None,
                 )
@@ -888,36 +937,46 @@ def _apply(source: bytes, edits: list[tuple[int, int, bytes]]) -> bytes:
     return source
 
 
-def _clashes(item: _Item, others: list[_Item] | None) -> bool:
-    """Return True iff a new item cannot be added beside the items that already use its name.
+def _clashes(item: _Item, name: str, others: list[_Item] | None) -> bool:
+    """Return True iff a name of a new item cannot be added beside the items that already use it.
 
     Args:
         item (_Item): An item the session added.
-        others (list[_Item] | None): The items other sessions added with the same name.
+        name (str): One of the item's `names`.
+        others (list[_Item] | None): The items other sessions added that introduce `name`.
 
     Returns:
-        bool: True unless every one of `others` pairs a function prototype with a definition.
+        bool: True unless each of `others`, together with `item`, pairs a prototype of the
+            function `name` with a definition of it.
     """
     return any(
-        not (_is_prototype(item) and other.kind == "function")
-        and not (item.kind == "function" and _is_prototype(other))
+        not (_is_prototype(item, name) and other.defines(name))
+        and not (item.defines(name) and _is_prototype(other, name))
         for other in others or ()
     )
 
 
-def _is_prototype(item: _Item) -> bool:
-    """Return True iff an item is a function declaration without a body.
+def _is_prototype(item: _Item, name: str) -> bool:
+    """Return True iff an item declares the given name as a function, without a body.
+
+    Only the declarator of `name` counts, so `int f(void), g;` is a prototype of `f` but not of
+    `g`.
 
     Args:
         item (_Item): An item.
+        name (str): A name.
 
     Returns:
-        bool: True iff the item declares a named function and is not a `typedef`.
+        bool: True iff the item is a declaration other than a `typedef`, and the declarator of
+            `name` is followed by a parameter list.
     """
-    if item.kind != "declaration" or item.name is None or item.tokens[0] == "typedef":
+    if item.kind != "declaration" or item.tokens[0] == "typedef":
         return False
-    index = item.tokens.index(item.name)
-    return item.tokens[index + 1 : index + 2] == ("(",)
+    return any(
+        introduced.text == name
+        and item.tokens[introduced.index + 1 : introduced.index + 2] == ("(",)
+        for introduced in item.names
+    )
 
 
 def _after_comments(source: bytes, starts: list[int], position: int, comments: list[bytes]) -> int:
@@ -971,11 +1030,16 @@ def function_line(source: bytes, function: str) -> int | None:
         function (str): The function's name.
 
     Returns:
-        int | None: The line of its first definition, or None when it is not found.
+        int | None: The line that the header of its first definition starts on, or None when it
+            is not found. In a definition whose header differs between preprocessor branches,
+            that is the line of the header that names `function`.
     """
     for item in _split_items(_tokenize(source)[0]):
-        if item.kind == "function" and item.introduces(function):
-            return item.line
+        if item.kind != "function":
+            continue
+        for name, start in zip(item.body_names, item.header_starts, strict=True):
+            if name == function:
+                return item.lines[start]
     return None
 
 
@@ -992,6 +1056,8 @@ def _parts(item: _Item) -> list[_Part]:
     Returns:
         list[_Part]: The parts, in order; items with the same tokens have the same number.
     """
+    if item.kind == "function" and len(item.body_offsets) < 2:
+        return [_Part(item.start, item.end, tuple(name for name in item.body_names if name))]
     if len(item.body_offsets) < 2:
         return [_Part(item.start, item.end, tuple(name.text for name in item.names))]
     starts = (item.start, *item.body_offsets)
@@ -1091,10 +1157,11 @@ def _align(base: _Parsed, snapshot: _Parsed) -> _Comparison:
 
 
 def _code_text(raw: bytes) -> bytes:
-    """Return an item's text with comments removed and whitespace collapsed.
+    """Return an item's tokens, comments removed, each separated from the next by one space.
 
     Unlike an item's tokens this keeps contract clauses, so two items with equal tokens and
-    different `_code_text` differ only in their contracts.
+    different `_code_text` differ only in their contracts. Formatting alone, such as
+    `return(0);` versus `return (0);`, makes no difference.
 
     Args:
         raw (bytes): The item's bytes.
@@ -1102,7 +1169,11 @@ def _code_text(raw: bytes) -> bytes:
     Returns:
         bytes: The normalized text.
     """
-    return b" ".join(_without_comments(raw).split())
+    return " ".join(
+        match.group()
+        for match in _TOKEN.finditer(raw.decode("latin-1"))
+        if match.lastgroup not in ("space", "newline", "comment")
+    ).encode("latin-1")
 
 
 def _without_comments(text: bytes) -> bytes:
@@ -1570,6 +1641,7 @@ def _make_item(
     """
     texts = tuple(token.text for token in tokens)
     body_names: tuple[str | None, ...] = ()
+    header_starts: tuple[int, ...] = ()
     names: list[_Name] = []
     unnamed = False
     if kind == "directive":
@@ -1590,16 +1662,24 @@ def _make_item(
             header_ends = [
                 index for index, token in enumerate(tokens) if token.offset in body_offsets
             ]
-        body_names = tuple(
-            _name_before_last_group(_without_attributes(list(texts[:index])))
-            for index in header_ends
+        name_indices = [_function_name_index(texts, end) for end in header_ends]
+        body_names = tuple(None if index is None else texts[index] for index in name_indices)
+        header_starts = tuple(
+            _header_start(texts, header_ends, number) for number in range(len(header_ends))
         )
         name = body_names[0]
-        names = [
-            _Name(body_name, _last_index(texts, body_name, index))
-            for body_name, index in zip(body_names, header_ends, strict=True)
-            if body_name is not None
-        ]
+        for start, name_index in zip(header_starts, name_indices, strict=True):
+            if name_index is None:
+                continue
+            names.append(_Name(texts[name_index], name_index))
+            # The tags and enumerators that the return type defines have file scope; the
+            # parameters' do not.
+            specifiers = [
+                index for index in range(start, name_index) if not texts[index].startswith("#")
+            ]
+            names += _names_at(
+                texts, specifiers, _aggregate_names([texts[index] for index in specifiers])
+            )
         unnamed = None in body_names
     elif kind == "declaration":
         # A conditional inside the declaration can give it different names in different
@@ -1616,13 +1696,18 @@ def _make_item(
             variant_texts = [texts[index] for index in variant]
             declarators = _declarator_names(variant_texts)
             if number == 0 and declarators:
-                name = declarators[0]
+                name = None if declarators[0] is None else variant_texts[declarators[0]]
             unnamed = unnamed or None in declarators
-            for text in _aggregate_names(variant_texts) + declarators:
-                if text is not None:
-                    names.append(_Name(text, next(i for i in variant if texts[i] == text)))
+            found = [index for index in declarators if index is not None]
+            names += _names_at(texts, variant, _aggregate_names(variant_texts) + found)
     else:
         name = None
+    if kind in ("function", "declaration"):
+        # A directive inside the item, as in `int` / `#define N 1` / `x;`, defines its macro.
+        for index, text in enumerate(texts):
+            match = _DIRECTIVE_HEAD.match(text) if text.startswith("#") else None
+            if match and match.group(1) in _NAMING_DIRECTIVES and match.group(2):
+                names.append(_Name(match.group(2), index))
     unique = {}
     for introduced in sorted(names, key=lambda introduced: introduced.index):
         unique.setdefault(introduced.text, introduced)
@@ -1635,27 +1720,68 @@ def _make_item(
         end=tokens[-1].end,
         body_offsets=body_offsets,
         body_names=body_names,
+        header_starts=header_starts,
         names=tuple(unique.values()),
         unnamed=unnamed,
     )
 
 
-def _last_index(texts: Sequence[str], text: str, end: int) -> int:
-    """Return the index of the last occurrence of the given token before an index.
+def _names_at(texts: Sequence[str], positions: Sequence[int], indices: list[int]) -> list[_Name]:
+    """Return the names at the given indices of a subsequence of an item's tokens.
 
     Args:
-        texts (Sequence[str]): Tokens.
-        text (str): A token that occurs among `texts[:end]`.
-        end (int): The index to search before.
+        texts (Sequence[str]): The item's tokens.
+        positions (Sequence[int]): The indices into `texts` of the tokens of the subsequence.
+        indices (list[int]): Indices into the subsequence of tokens that are names.
 
     Returns:
-        int: The largest index less than `end` at which `texts` holds `text`.
+        list[_Name]: One name per entry of `indices`, at its index among `texts`.
     """
-    return next(index for index in range(end - 1, -1, -1) if texts[index] == text)
+    return [_Name(texts[positions[index]], positions[index]) for index in indices]
 
 
-def _name_before_last_group(texts: Sequence[str]) -> str | None:
-    """Return the name of the function whose parameter list is the last parenthesized group.
+def _function_name_index(texts: Sequence[str], header_end: int) -> int | None:
+    """Return the index of the token that a function definition's header names.
+
+    Args:
+        texts (Sequence[str]): The definition's tokens.
+        header_end (int): The index just past the header: of the brace that opens the body, or,
+            in a K&R definition, of the token after the identifier list.
+
+    Returns:
+        int | None: The index into `texts` of the function's name, or None when it cannot be
+            told.
+    """
+    kept = _attribute_free(texts[:header_end])
+    found = _name_index_before_last_group([texts[index] for index in kept])
+    return None if found is None else kept[found]
+
+
+def _header_start(texts: Sequence[str], header_ends: list[int], number: int) -> int:
+    """Return the index of the first token of one header of a function definition.
+
+    The first header starts the definition. A later header, in another branch of a
+    conditional, starts at the first token after the previous header's brace that is not a
+    directive.
+
+    Args:
+        texts (Sequence[str]): The definition's tokens.
+        header_ends (list[int]): For each header, the index just past it.
+        number (int): The header's position in `header_ends`.
+
+    Returns:
+        int: The index into `texts` of the header's first token.
+    """
+    if number == 0:
+        return 0
+    start = header_ends[number - 1] + 1
+    while start < header_ends[number] and texts[start].startswith("#"):
+        start += 1
+    return min(start, header_ends[number])
+
+
+def _name_index_before_last_group(texts: Sequence[str]) -> int | None:
+    """Return the index of the name of the function whose parameter list is the last group.
 
     The name is usually the identifier before that group. When a parenthesized declarator
     precedes the group instead, the name is inside that declarator: in `int (*get(void))(int)`, a
@@ -1668,7 +1794,8 @@ def _name_before_last_group(texts: Sequence[str]) -> str | None:
         texts (Sequence[str]): Tokens ending, possibly after directives, with a `)`.
 
     Returns:
-        str | None: The name, or None when there is no such group or name.
+        int | None: The index into `texts` of the name, or None when there is no such group or
+            name.
     """
     closing = len(texts) - 1
     while closing >= 0 and texts[closing] != ")":
@@ -1685,16 +1812,17 @@ def _name_before_last_group(texts: Sequence[str]) -> str | None:
         # `int` with an attribute macro: `ATTR(x) f(void)`.
         earlier_opening = _group_start(texts, opening - 2)
         if earlier_opening is not None and earlier_opening >= 2:
-            return _name_before_last_group(texts[: opening - 1])
+            return _name_index_before_last_group(texts[: opening - 1])
     if candidate == ")":
         declarator_start = _group_start(texts, opening - 1)
         if declarator_start is None:
             return None
         declarator = texts[declarator_start + 1 : opening - 1]
         if len(declarator) == 1:
-            return declarator[0] if _IDENTIFIER.match(declarator[0]) else None
-        return _name_before_last_group(declarator)
-    return candidate if _IDENTIFIER.match(candidate) else None
+            return declarator_start + 1 if _IDENTIFIER.match(declarator[0]) else None
+        inner = _name_index_before_last_group(declarator)
+        return None if inner is None else declarator_start + 1 + inner
+    return opening - 1 if _IDENTIFIER.match(candidate) else None
 
 
 # The most combinations of the branches of its conditionals that a declaration's names are
@@ -1707,7 +1835,8 @@ def _branch_variants(texts: Sequence[str]) -> list[list[int]] | None:
 
     There is one sequence per combination of a branch of each conditional among `texts`; a
     conditional without `#else` can also contribute none of its branches. Every branch is taken
-    to be live, even the first branch of an `#if 0`.
+    to be live, except the dead first branch of an `#if 0`: it is part of the token of the
+    `#if 0`, so its names are never counted (rule 4 exempts it).
 
     Args:
         texts (Sequence[str]): An item's tokens, directives included.
@@ -1749,8 +1878,8 @@ def _branch_variants(texts: Sequence[str]) -> list[list[int]] | None:
     return None if enclosing else current
 
 
-def _declarator_names(texts: list[str]) -> list[str | None]:
-    """Return the names that the declarators of a file-scope declaration declare.
+def _declarator_names(texts: list[str]) -> list[int | None]:
+    """Return where the names that the declarators of a file-scope declaration declare are.
 
     Handles the shapes agents write for helpers: a tagged `struct`/`union`/`enum` definition, a
     `typedef`, a function prototype, and variables with or without initializers.
@@ -1759,99 +1888,162 @@ def _declarator_names(texts: list[str]) -> list[str | None]:
         texts (list[str]): A declaration's tokens, without directives and without its final `;`.
 
     Returns:
-        list[str | None]: One entry per declarator, in order: its name, or None when the shape is
-            not recognised. A `struct`, `union` or `enum` declared with no declarator, as in
-            `struct S { int a; };`, gives its tag, or nothing when it has none.
+        list[int | None]: One entry per declarator, in order: the index into `texts` of its
+            name, or None when the shape is not recognised. A `struct`, `union` or `enum`
+            declared with no declarator, as in `struct S { int a; };`, gives its tag, or nothing
+            when it has none.
     """
-    body = _without_attributes(texts)
-    if not body:
+    kept = _attribute_free(texts)
+    if not kept:
         return [None]
-    top_level = _without_brace_groups(body)
+    top_level = _outside_groups(texts, kept, "{", "}")
+    top_texts = [texts[index] for index in top_level]
     # A tag, possibly after attribute macros, as in `struct ALIGNED(8) S { int a; };`.
-    if top_level and top_level[0] in _AGGREGATE_KEYWORDS and _is_aggregate_head(top_level[1:]):
-        tag = top_level[-1]
-        return [tag] if len(top_level) > 1 and _IDENTIFIER.match(tag) else []
-    typedef = body[0] == "typedef"
+    if top_texts and top_texts[0] in _AGGREGATE_KEYWORDS and _is_aggregate_head(top_texts[1:]):
+        return [top_level[-1]] if len(top_level) > 1 and _IDENTIFIER.match(top_texts[-1]) else []
+    typedef = texts[kept[0]] == "typedef"
     return [
-        _declarator_name(declarator, typedef=typedef)
-        for declarator in _split_declarators(top_level)
+        _declarator_name(texts, declarator, typedef=typedef)
+        for declarator in _split_declarators(texts, top_level)
     ]
 
 
-def _split_declarators(texts: list[str]) -> list[list[str]]:
+def _split_declarators(texts: list[str], positions: list[int]) -> list[list[int]]:
     """Return the tokens of a declaration that has no brace groups, split at its declarators.
 
     Args:
-        texts (list[str]): A declaration's tokens, without brace groups.
+        texts (list[str]): A declaration's tokens.
+        positions (list[int]): The indices into `texts` of its tokens outside brace groups.
 
     Returns:
-        list[list[str]]: The tokens between the commas that are outside every parenthesized
-            and bracketed group, such as `int a [ 2 ]` and `* b` for `int a[2], *b`.
+        list[list[int]]: The indices of the tokens between the commas that are outside every
+            parenthesized and bracketed group, such as `int a [ 2 ]` and `* b` for
+            `int a[2], *b`.
     """
-    declarators: list[list[str]] = [[]]
+    declarators: list[list[int]] = [[]]
     depth = 0
-    for text in texts:
+    for index in positions:
+        text = texts[index]
         if depth == 0 and text == ",":
             declarators.append([])
             continue
         depth += (text in ("(", "[")) - (text in (")", "]"))
-        declarators[-1].append(text)
+        declarators[-1].append(index)
     return declarators
 
 
-def _declarator_name(texts: list[str], *, typedef: bool) -> str | None:
-    """Return the name that one declarator of a file-scope declaration declares.
+def _declarator_name(texts: list[str], positions: list[int], *, typedef: bool) -> int | None:
+    """Return where the name that one declarator of a file-scope declaration declares is.
 
     Args:
-        texts (list[str]): The declarator's tokens, such as `* b = 0`; for the first declarator,
-            preceded by the declaration's specifiers, as in `int a [ 2 ]`.
+        texts (list[str]): A declaration's tokens.
+        positions (list[int]): The indices into `texts` of the declarator's tokens, such as
+            `* b = 0`; for the first declarator, preceded by the declaration's specifiers, as in
+            `int a [ 2 ]`.
         typedef (bool): True if the declaration is a `typedef`.
 
     Returns:
-        str | None: The name, or None when the shape is not recognised.
+        int | None: The index into `texts` of the name, or None when the shape is not
+            recognised.
     """
-    if "=" in texts:
-        texts = texts[: texts.index("=")]
+    view = [texts[index] for index in positions]
+    if "=" in view:
+        positions = positions[: view.index("=")]
+    # An array bound is not part of the name, and parentheses in it, as in `a[sizeof(int)]`,
+    # are not a parameter list.
+    positions = _outside_groups(texts, positions, "[", "]")
+    view = [texts[index] for index in positions]
     # A pointer declarator `( * name )` outside every parameter list, as in `int (*fp)(int);`.
     parentheses = 0
-    for index, text in enumerate(texts):
+    for index, text in enumerate(view):
         if (
             parentheses == 0
-            and texts[index : index + 2] == ["(", "*"]
-            and texts[index + 3 : index + 4] == [")"]
+            and view[index : index + 2] == ["(", "*"]
+            and view[index + 3 : index + 4] == [")"]
         ):
-            return texts[index + 2] if _IDENTIFIER.match(texts[index + 2]) else None
+            return positions[index + 2] if _IDENTIFIER.match(view[index + 2]) else None
         if text == "(":
             parentheses += 1
         elif text == ")":
             parentheses = max(parentheses - 1, 0)
-    if not typedef and "(" in texts:
+    lead = 0
+    while lead < len(view) and view[lead] in _SPECIFIER_KEYWORDS:
+        lead += 1
+    if view[lead : lead + 1] in (["("], ["*"]):
+        # A declarator with no type before it, as the second one of `int a, (b), *c;`.
+        found = _declarator_identifier(view, lead)
+        if found is not None:
+            return positions[found]
+    elif (
+        lead + 1 < len(view)
+        and _IDENTIFIER.match(view[lead])
+        and view[lead] not in _TYPE_KEYWORDS
+        and view[lead + 1] == "("
+        and _declarator_identifier(view, lead + 1) is not None
+    ):
+        # `T (x)` declares `x` if `T` names a type, and calls a macro `T` otherwise: it is not
+        # a prototype of `T`, whose parameter list would not be a lone declarator. Which one it
+        # is cannot be told.
+        return None
+    if not typedef and "(" in view:
         # A prototype is named like a definition, so `int (*get(void))(int);` declares `get`.
-        return _name_before_last_group(texts)
-    if "[" in texts:
-        texts = texts[: texts.index("[")]
-    candidate = texts[-1] if texts else ""
+        found = _name_index_before_last_group(view)
+        return None if found is None else positions[found]
+    candidate = view[-1] if view else ""
     # An anonymous `enum { ... };` has no name.
     if candidate in _AGGREGATE_KEYWORDS:
         return None
-    return candidate if _IDENTIFIER.match(candidate) else None
+    return positions[-1] if _IDENTIFIER.match(candidate) else None
 
 
-def _aggregate_names(texts: list[str]) -> list[str]:
-    """Return the tags and enumerators that the `struct`, `union` and `enum` bodies define.
+def _declarator_identifier(texts: Sequence[str], start: int) -> int | None:
+    """Return the index of the name of a declarator that has no type specifiers before it.
 
-    Bodies nested in other bodies count, because C gives their tags and enumerators file scope
-    too. A tag with no body, as in `struct S *p`, is not defined here.
+    The declarator is pointers, then a name or a parenthesized declarator, then at most
+    parameter lists: in `* ( * p ) ( int )` the name is `p`.
 
     Args:
-        texts (list[str]): A declaration's tokens, without directives.
+        texts (Sequence[str]): Tokens, without array bounds.
+        start (int): The index into `texts` that the declarator starts at.
 
     Returns:
-        list[str]: The tags and enumerators, in order; for `enum E { RED, GREEN = 2 }`, they
-            are `E`, `RED` and `GREEN`.
+        int | None: The index into `texts` of the name, or None when the tokens at `start` are
+            not such a declarator, as `( int x )` and `( a , b )` are not.
     """
-    texts = _without_attributes(texts)
-    names: list[str] = []
+    index = start
+    while index < len(texts) and (texts[index] == "*" or texts[index] in _QUALIFIER_KEYWORDS):
+        index += 1
+    if index >= len(texts):
+        return None
+    if texts[index] == "(":
+        return _declarator_identifier(texts, index + 1)
+    if (
+        _IDENTIFIER.match(texts[index])
+        and texts[index] not in _TYPE_KEYWORDS
+        and texts[index + 1 : index + 2] in ([], [")"], ["("])
+    ):
+        return index
+    return None
+
+
+def _aggregate_names(original: list[str]) -> list[int]:
+    """Return where the tags and enumerators that `struct`, `union` and `enum` bodies define are.
+
+    Bodies nested in other bodies count, because C gives their tags and enumerators file scope
+    too. A tag with no body, as in `struct S *p`, is not defined here. It declares a new type
+    only when no declaration of `S` is in scope, and that can be one in a header, which this
+    check does not see; so such a tag is not taken for a name the item introduces.
+
+    Args:
+        original (list[str]): A declaration's tokens, without directives.
+
+    Returns:
+        list[int]: The indices into `original` of the tags and enumerators, in order; for
+            `enum E { RED, GREEN = 2 }`, those of `E`, `RED` and `GREEN`.
+    """
+    kept = _attribute_free(original)
+    texts = [original[index] for index in kept]
+    names: list[int] = []
     for keyword, text in enumerate(texts):
         if text not in _AGGREGATE_KEYWORDS:
             continue
@@ -1865,26 +2057,26 @@ def _aggregate_names(texts: list[str]) -> list[str]:
                     break
                 index = closing + 1
             else:
-                tag = texts[index]
+                tag = index
                 index += 1
                 break
         if texts[index : index + 1] != ["{"]:
             continue
         if tag is not None:
-            names.append(tag)
+            names.append(kept[tag])
         if text != "enum":
             continue
         # Each enumerator is the first token of an element of the body.
         depth = 0
         starts_element = True
-        for element_text in texts[index + 1 :]:
+        for element, element_text in enumerate(texts[index + 1 :], start=index + 1):
             if depth == 0 and element_text == "}":
                 break
             if depth == 0 and element_text == ",":
                 starts_element = True
                 continue
             if starts_element and _IDENTIFIER.match(element_text):
-                names.append(element_text)
+                names.append(kept[element])
             starts_element = False
             depth += (element_text in ("(", "[", "{")) - (element_text in (")", "]", "}"))
     return names
@@ -1902,10 +2094,27 @@ def _without_attributes(texts: list[str]) -> list[str]:
         list[str]: The tokens, minus each keyword in `_ATTRIBUTE_KEYWORDS` that is followed by a
             parenthesized group, and minus that group.
     """
-    kept: list[str] = []
+    return [texts[index] for index in _attribute_free(texts)]
+
+
+def _attribute_free(texts: Sequence[str]) -> list[int]:
+    """Return the indices of the tokens that `_without_attributes` keeps.
+
+    Args:
+        texts (Sequence[str]): Tokens of a declaration or of a function definition.
+
+    Returns:
+        list[int]: The indices into `texts` of the tokens outside attributes, alignment
+            specifiers and asm labels, in order.
+    """
+    kept: list[int] = []
     index = 0
     while index < len(texts):
-        if texts[index] in _ATTRIBUTE_KEYWORDS and texts[index + 1 : index + 2] == ["("]:
+        if (
+            texts[index] in _ATTRIBUTE_KEYWORDS
+            and index + 1 < len(texts)
+            and texts[index + 1] == "("
+        ):
             depth = 0
             index += 1
             while index < len(texts):
@@ -1914,40 +2123,38 @@ def _without_attributes(texts: list[str]) -> list[str]:
                 if depth == 0:
                     break
             continue
-        kept.append(texts[index])
+        kept.append(index)
         index += 1
     return kept
 
 
-def _without_brace_groups(texts: list[str]) -> list[str]:
-    """Return the tokens of a declaration that are outside every brace group.
+def _outside_groups(
+    texts: list[str], positions: list[int], opening: str, closing: str
+) -> list[int]:
+    """Return the tokens of a declaration that are outside every group of the given brackets.
 
-    Parentheses and brackets are kept, so a declarator can still be read; only `{ ... }` groups
-    (a struct body, an initializer list) are dropped.
-
-    For example, given the following:
-
-        struct S { int a; } s = { 1 };
-
-    The brace groups are removed, returning:
-
-        struct S s =
+    With braces, a declarator can still be read once `{ ... }` groups (a struct body, an
+    initializer list) are dropped: of `struct S { int a; } s = { 1 };`, what is left is
+    `struct S s =`. With square brackets, array bounds are dropped.
 
     Args:
         texts (list[str]): The declaration's tokens.
+        positions (list[int]): The indices into `texts` of the tokens to look at.
+        opening (str): The bracket that opens a group, such as `{`.
+        closing (str): The bracket that closes it, such as `}`.
 
     Returns:
-        list[str]: The tokens at brace depth zero.
+        list[int]: The entries of `positions` at depth zero, without the brackets themselves.
     """
-    kept: list[str] = []
+    kept: list[int] = []
     depth = 0
-    for text in texts:
-        if text == "{":
+    for index in positions:
+        if texts[index] == opening:
             depth += 1
-        elif text == "}":
-            depth -= 1
+        elif texts[index] == closing:
+            depth = max(depth - 1, 0)
         elif depth == 0:
-            kept.append(text)
+            kept.append(index)
     return kept
 
 
@@ -2174,7 +2381,7 @@ def _count_definitions(items: list[_Item], function: str) -> int:
     Returns:
         int: The number of definitions.
     """
-    return sum(1 for item in items if item.kind == "function" and item.introduces(function))
+    return sum(1 for item in items if item.defines(function))
 
 
 def _check_new_items(
@@ -2240,8 +2447,8 @@ def _check_new_functions_defined_once(items: list[_Item], new: set[int]) -> list
     defined: dict[str, list[dict[int, int]]] = {}
     for index, item in enumerate(items):
         wanted = (
-            {name.index: name.text for name in item.names}
-            if index in new and item.kind == "function"
+            {name.index: name.text for name in item.names if item.defines(name.text)}
+            if index in new
             else {}
         )
         for position, text in enumerate(item.tokens):
@@ -2304,9 +2511,11 @@ def _check_new_item(item: _Item, existing_names: set[str]) -> list[Violation]:
                 item.line,
             )
         ]
+    # A directive inside the item is checked by itself, by `_check_new_directive`.
     return [
         violation
         for name in item.names
+        if not item.tokens[name.index].startswith("#")
         for violation in _check_new_name(
             name.text, item.describe(name.text), item.lines[name.index], existing_names
         )

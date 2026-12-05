@@ -919,7 +919,8 @@ def test_a_session_working_on_a_later_header_merges_its_contract() -> None:
     )
     snapshot = base.replace(b"int g(int a) {", b"int g(int a) __CPROVER_requires(a > 0) {")
     assert check_edits(base, snapshot, "g") == []
-    assert function_line(base, "g") == 2
+    assert function_line(base, "f") == 2
+    assert function_line(base, "g") == 4
     assert functions_with_changed_contracts(base, snapshot) == ["g"]
     merged, report = merge_copy(
         canonical=base, snapshot=snapshot, fork_base=base, function="g", frozen_functions=set()
@@ -941,6 +942,91 @@ def test_a_session_working_on_a_later_header_merges_its_contract() -> None:
     )
     assert report.merged and b"requires(a > 0)" not in merged, report.reason
     assert report.dropped == ["function:g (a live session is working on it)"]
+
+
+def test_a_contract_on_a_later_header_merges_despite_a_reformatted_body() -> None:
+    base = b"#ifdef X\nint f(int a) {\n#else\nint g(int a) {\n#endif\n  return (a);\n}\n"
+    snapshot = base.replace(b"int g(int a) {", b"int g(int a) __CPROVER_requires(a > 0) {")
+    snapshot = snapshot.replace(b"return (a);", b"return(a);")
+    assert check_edits(base, snapshot, "g") == []
+    merged, report = merge_copy(
+        canonical=base, snapshot=snapshot, fork_base=base, function="g", frozen_functions=set()
+    )
+    assert report.merged, report.reason
+    assert b"int g(int a) __CPROVER_requires(a > 0) {" in merged and b"return (a);" in merged
+
+
+def test_the_prototype_exception_applies_to_the_declarator_of_the_clashing_name() -> None:
+    base = b"int s(int a) {\n  return a;\n}\n"
+    snapshot = base + b"int avocado_spec_b(void) {\n  return 0;\n}\n"
+    assert check_edits(base, snapshot, "s") == []
+    # `avocado_spec_b` is an object beside the prototype of `avocado_spec_a`.
+    canonical = base + b"int avocado_spec_a(void), avocado_spec_b;\n"
+    merged, report = merge_copy(
+        canonical=canonical, snapshot=snapshot, fork_base=base, function="s", frozen_functions=set()
+    )
+    assert not report.merged and merged == canonical
+    # Here `avocado_spec_b` is the prototype, and the definition can be added beside it.
+    canonical = base + b"int avocado_spec_a, avocado_spec_b(void);\n"
+    merged, report = merge_copy(
+        canonical=canonical, snapshot=snapshot, fork_base=base, function="s", frozen_functions=set()
+    )
+    assert report.merged, report.reason
+
+
+def test_rule_4_applies_to_tags_defined_in_a_return_type() -> None:
+    violations = _name_violations(
+        BASE, b"struct local_tag { int member; } *avocado_spec_make(void) {\n  return 0;\n}\n"
+    )
+    assert [violation.message.split(" is ")[0] for violation in violations] == [
+        "the declaration of local_tag"
+    ]
+    prefixed = b"struct avocado_spec_s { int member; } *avocado_spec_make(void) {\n  return 0;\n}\n"
+    assert _name_violations(BASE, prefixed) == []
+
+
+def test_rule_4_reports_the_line_of_the_name_token() -> None:
+    violations = _name_violations(BASE, b"int bad(\nint bad) {\n  return bad;\n}\n")
+    assert [(violation.message.split(" is ")[0], violation.line) for violation in violations] == [
+        ("function bad", 11)
+    ]
+    base = BASE.replace(b"/* swap two ints */", b"struct bad;\n/* swap two ints */")
+    violations = _name_violations(base, b"struct bad\nbad;\n")
+    assert [(violation.message.split(" is ")[0], violation.line) for violation in violations] == [
+        ("the declaration of bad", 13)
+    ]
+
+
+def test_a_macro_defined_inside_an_original_declaration_is_an_existing_name() -> None:
+    base = BASE.replace(
+        b"/* swap two ints */", b"int\n#define AVOCADO_SPEC_SIZE 1\noriginal;\n/* swap two ints */"
+    )
+    violations = _name_violations(base, b"#define AVOCADO_SPEC_SIZE 2\n")
+    assert len(violations) == 1 and "redefines a name" in violations[0].message, violations
+    item = next(item for item in _items(base) if item.name == "original")
+    assert [name.text for name in item.names] == ["AVOCADO_SPEC_SIZE", "original"]
+
+
+def test_parentheses_in_an_array_bound_are_not_a_parameter_list() -> None:
+    assert _name_violations(BASE, b"int avocado_spec_a[sizeof(int)];\n") == []
+    assert _name_violations(BASE, b"int (*avocado_spec_t[2])(int);\n") == []
+    assert _names(b"int avocado_spec_a[sizeof(int)];\nint f(int x[sizeof(int)]);\n") == [
+        "avocado_spec_a",
+        "f",
+    ]
+
+
+def test_a_parenthesized_declarator_after_a_type_name_is_not_taken_for_a_prototype() -> None:
+    violations = _name_violations(
+        BASE, b"typedef int avocado_spec_type;\navocado_spec_type (plain);\n"
+    )
+    assert len(violations) == 1 and "could not tell which name" in violations[0].message
+    assert _names(b"int a, (b), *c;\n") == ["a"]
+    assert [name.text for name in _items(b"int a, (b), *c;\n")[0].names] == ["a", "b", "c"]
+
+
+def test_rule_4_exempts_the_dead_branch_of_an_if_0() -> None:
+    assert _name_violations(BASE, b"#if 0\nint plain;\n#endif\n") == []
 
 
 def test_a_function_followed_by_macros_is_found_under_its_own_name() -> None:
