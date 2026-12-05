@@ -10,7 +10,9 @@
 #
 # Reads `<data-dir>/runs/<label>/<run-id>/<benchmark>/` and overwrites
 # `<data-dir>/<label>-<run-id>-<benchmark>.jsonl`. AVOCADO_DATA_DIR defaults to this checkout's
-# `avocado-experimental-data`.
+# `avocado-experimental-data`. The scorer uses the stubs `run_agent_experiment.sh` saved in
+# `<data-dir>/stubs/<label>/<run-id>/<benchmark>/`; for a run saved before that existed, it warns
+# and falls back to this checkout's `stubs/`.
 set -euo pipefail
 
 if [ "$#" -lt 3 ]; then
@@ -23,7 +25,9 @@ run_id="$2"
 shift 2
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-data_dir="${AVOCADO_DATA_DIR:-${repo_root}/avocado-experimental-data}"
+# Resolve the data directory before the `cd` below, so a relative AVOCADO_DATA_DIR keeps its
+# caller-relative meaning.
+data_dir="$(realpath -- "${AVOCADO_DATA_DIR:-${repo_root}/avocado-experimental-data}")"
 cd "${repo_root}"
 unset VIRTUAL_ENV
 
@@ -32,6 +36,21 @@ for benchmark in "$@"; do
   jsonl="${data_dir}/${label}-${run_id}-${benchmark}.jsonl"
   find "${work_dir}" \( -name '*.goto' -o -name '*-callgraph.json' -o -name '*__mutant_*' \) -delete
   echo "== rescoring ${label}/${run_id}/${benchmark}"
+  # Score against the stubs the run's agent pass left behind, as the original scoring did.
+  # `run_agent_experiment.sh` copies the stubs into `<stubs_dir>.tmp` and renames it, so
+  # `<stubs_dir>` is always complete; a leftover `.tmp` is a partial copy from an interrupted run.
+  stubs_dir="${data_dir}/stubs/${label}/${run_id}/${benchmark}"
+  if [ -e "${stubs_dir}.tmp" ]; then
+    echo "$0: removing ${stubs_dir}.tmp, a partial stub snapshot left by an interrupted run" >&2
+    rm -rf -- "${stubs_dir}.tmp"
+  fi
+  if [ -d "${stubs_dir}" ]; then
+    export AVOCADO_STUBS_DIR="${stubs_dir}"
+  else
+    unset AVOCADO_STUBS_DIR
+    echo "$0: warning: no saved stubs in ${stubs_dir}; using ${repo_root}/stubs," \
+      "which may differ from the stubs the run's agent pass used" >&2
+  fi
   # Publish the result only once the scorer succeeds, so a failed or interrupted pass keeps the
   # previous complete file.
   ./eval/mutants/evaluate_specification_quality.py "${work_dir}" --auto-include --mutation \
