@@ -285,8 +285,13 @@ case "$RUNNER" in
     export PATH="$SHIM_DIR:$PATH"
     echo "run-isolated: file: $TARGET"
     COMMAND=(avocado-verify --file "$TARGET")
+    # The driver names its log by Python's Path.stem, which drops an extension only from the
+    # basename, so a dot in a directory name (e.g. /app/lz4-1.9/lib) is kept.
+    TARGET_STEM="$TARGET"
+    case "$(basename "$TARGET" | sed 's/^\.//')" in *.?*) TARGET_STEM="${TARGET%.*}" ;; esac
+    VERIFY_LOG="$TARGET_STEM-avocado-verify.jsonl"
     if [ -n "$RESUME" ]; then
-      COMMAND+=(--resume-from "${TARGET%.*}-avocado-verify.jsonl")
+      COMMAND+=(--resume-from "$VERIFY_LOG")
     fi
     ;;
 esac
@@ -306,7 +311,7 @@ case "$RUNNER" in
     jq -r '.result // empty' "$OUT_DIR/claude-output.json" 2>/dev/null | head -c 2000 || true
     ;;
   avocado-verify)
-    jq -c 'select(.type == "run_summary")' "${TARGET%.*}-avocado-verify.jsonl" 2>/dev/null \
+    jq -c 'select(.type == "run_summary")' "$VERIFY_LOG" 2>/dev/null \
       | tail -n 1 || true
     ;;
 esac

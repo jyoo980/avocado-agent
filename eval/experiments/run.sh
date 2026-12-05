@@ -232,7 +232,11 @@ if [[ "$PROMPT" == *"{file}"* ]] && [ -z "$FILE" ]; then
   exit 1
 fi
 if [ -n "$RESUME" ]; then
-  RESUME_LOG="$RESUME/subject/${FILE%.*}-avocado-verify.jsonl"
+  # The driver names its log by Python's Path.stem, which drops an extension only from the
+  # basename, so a dot in a directory name (e.g. v1.2/util) is kept.
+  FILE_STEM="$FILE"
+  case "$(basename "$FILE" | sed 's/^\.//')" in *.?*) FILE_STEM="${FILE%.*}" ;; esac
+  RESUME_LOG="$RESUME/subject/$FILE_STEM-avocado-verify.jsonl"
   [ -f "$RESUME_LOG" ] || { echo "--resume: no driver log to resume from at '$RESUME_LOG'" >&2; exit 1; }
   echo "resuming $RESUME ($(grep -c '"function"' "$RESUME_LOG") function record(s) so far)"
 fi
