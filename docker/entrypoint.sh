@@ -27,4 +27,28 @@ fi
 export VIRTUAL_ENV=/app/.venv
 export PATH=/app/.venv/bin:$PATH
 
-"$@"
+# The command cannot be exec'ed, because the EXIT trap must run after it. But this shell is PID 1,
+# which ignores any signal it has no handler for, and Bash defers a trapped signal until a
+# foreground command finishes, so `docker stop` would never reach the command. Instead, run the
+# command in the background, forward stop signals to it, and wait for it. A background command
+# would read /dev/null and ignore SIGINT and SIGQUIT, so keep this shell's stdin and restore the
+# default dispositions. A terminal already sends SIGINT and SIGQUIT to the command (which shares
+# this shell's process group), so forward those only when there is no terminal.
+env --default-signal=INT,QUIT "$@" <&0 &
+child=$!
+forward() { kill -s "$1" "$child" 2>/dev/null || true; }
+trap 'forward TERM' TERM
+trap 'forward HUP' HUP
+if [ -t 0 ]; then
+  trap : INT QUIT
+else
+  trap 'forward INT' INT
+  trap 'forward QUIT' QUIT
+fi
+# `wait` returns early when a trapped signal arrives; keep waiting until the command has exited.
+while :; do
+  status=0
+  wait "$child" || status=$?
+  kill -0 "$child" 2>/dev/null || break
+done
+exit "$status"
