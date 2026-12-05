@@ -8,7 +8,7 @@ from itertools import count
 from pathlib import Path
 
 from tools.construct_call_graph import CALL_GRAPH_FILE_SUFFIX
-from tools.run_cbmc import RunCbmcResult
+from tools.run_cbmc import CBMC_RUN_LOG_FILE_SUFFIX, RunCbmcResult
 
 # 0 indicates success, 10 indicates failure, 124 indicates timeout.
 _CBMC_RETURN_CODES_SUCCESS_FAILURE_TIMEOUT = frozenset({0, 10, 124})
@@ -116,12 +116,13 @@ def get_bounded_mutant_file_name(
     For a nonzero `attempt` (see `create_mutant_file`), `<index>` is followed by `-<attempt>`, as
     in `foo__mutant_bar_0-1.c`.
 
-    If the readable name, or the name of the call graph that `construct_call_graph` caches for it,
-    would exceed the filesystem's per-component length limit, the function name is replaced by a
-    short digest of the full (stem, function) pair, and the stem is truncated if needed. The name
-    then stays bounded but is still distinct for each function, index and attempt. It always
-    contains `__<marker>_`, so it still matches the patterns that `make clean-mutants` removes,
-    and `is_mutant_artifact()` recognizes it.
+    If the readable name, or the name of the call graph that `construct_call_graph` caches for it
+    or of the log to which `run_cbmc` appends its runs on it, would exceed the filesystem's
+    per-component length limit, the function name is replaced by a short digest of the full
+    (stem, function) pair, and the stem is truncated if needed. The name then stays bounded but is
+    still distinct for each function, index and attempt. It always contains `__<marker>_`, so it
+    still matches the patterns that `make clean-mutants` removes, and `is_mutant_artifact()`
+    recognizes it.
 
     Byte lengths are measured with `os.fsencode`, which counts name bytes the way the filesystem
     does. It uses surrogateescape, so basenames that are not valid UTF-8 do not raise.
@@ -137,10 +138,13 @@ def get_bounded_mutant_file_name(
     Returns:
         str: The mutant file name (a single path component).
     """
-    # Verifying a mutant may cache its call graph next to it, under a name in which the call-graph
-    # suffix replaces `suffix`; that name must fit too.
+    # Verifying a mutant may cache its call graph and append to a CBMC run log next to it, under
+    # names in which the call-graph or run-log suffix replaces `suffix`; those names must fit too.
+    longest_artifact_suffix_bytes = max(
+        len(os.fsencode(s)) for s in (CALL_GRAPH_FILE_SUFFIX, CBMC_RUN_LOG_FILE_SUFFIX)
+    )
     max_name_bytes = _MAX_FILE_NAME_BYTES - max(
-        0, len(CALL_GRAPH_FILE_SUFFIX) - len(os.fsencode(suffix))
+        0, longest_artifact_suffix_bytes - len(os.fsencode(suffix))
     )
     index_part = f"{index}-{attempt}" if attempt else str(index)
     name = f"{stem}__{marker}_{function}_{index_part}{suffix}"

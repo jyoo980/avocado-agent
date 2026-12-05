@@ -66,6 +66,10 @@ _GOTO_CC_TIMEOUT_SEC = 30
 # both in the CLI exit code and in the JSONL invocation log.
 _TIMEOUT_RETURNCODE = 124
 
+# The suffix that replaces a C file's suffix in the name of its run log; see
+# `get_cbmc_run_log_path()`.
+CBMC_RUN_LOG_FILE_SUFFIX = "-cbmc-runs.jsonl"
+
 # `--unwind` argument to CBMC.
 _CBMC_UNWIND = 5
 
@@ -1156,7 +1160,7 @@ def get_cbmc_run_log_path(source_path: Path) -> Path:
     Returns:
         Path: The path of the run log, such as `/src/foo-cbmc-runs.jsonl`.
     """
-    return source_path.with_name(f"{source_path.stem}-cbmc-runs.jsonl")
+    return source_path.with_name(f"{source_path.stem}{CBMC_RUN_LOG_FILE_SUFFIX}")
 
 
 def _log_invocation(
