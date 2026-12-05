@@ -9,14 +9,15 @@ rechecks.
 from __future__ import annotations
 
 import filecmp
+import os
 import shutil
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from tools.run_cbmc import VACUOUS_VERDICT
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
-    from pathlib import Path
 
 # Suffix of the directory beside the canonical file in which the harness keeps the transcripts of
 # the sessions it had to stop at the session timeout.
@@ -145,7 +146,9 @@ def _snapshot_files(directory: Path) -> list[Path]:
     """Return the files under `directory` that a snapshot copies, relative to `directory`.
 
     A file is left out when `SNAPSHOT_IGNORE` leaves out its name or the name of any directory
-    between `directory` and it, as `shutil.copytree` does when it copies a snapshot.
+    between `directory` and it, as `shutil.copytree` does when it copies a snapshot. Like
+    `shutil.copytree`, this follows symbolic links to directories, and it does not descend into a
+    directory that `SNAPSHOT_IGNORE` leaves out.
 
     Args:
         directory (Path): A source directory or a session's copy of one.
@@ -154,15 +157,13 @@ def _snapshot_files(directory: Path) -> list[Path]:
         list[Path]: Relative paths, in no particular order.
     """
     files: list[Path] = []
-    for path in directory.rglob("*"):
-        if not path.is_file():
-            continue
-        relative = path.relative_to(directory)
-        parent = directory
-        for part in relative.parts:
-            if SNAPSHOT_IGNORE(str(parent), [part]):
-                break
-            parent = parent / part
-        else:
-            files.append(relative)
+    for dirpath, dirnames, filenames in os.walk(directory, followlinks=True):
+        ignored = SNAPSHOT_IGNORE(dirpath, [*dirnames, *filenames])
+        dirnames[:] = [name for name in dirnames if name not in ignored]
+        parent = Path(dirpath)
+        files.extend(
+            (parent / name).relative_to(directory)
+            for name in filenames
+            if name not in ignored and (parent / name).is_file()
+        )
     return files

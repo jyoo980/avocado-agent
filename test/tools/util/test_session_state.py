@@ -60,6 +60,29 @@ def test_files_inside_an_ignored_directory_are_not_stray(tmp_path: Path) -> None
     assert find_stray_files(session_file, canonical_file, canonical_file.read_bytes()) == []
 
 
+def test_a_file_deleted_beneath_a_symlinked_directory_is_stray(tmp_path: Path) -> None:
+    """The snapshot copies a symlinked directory's files, so deleting one from the copy counts."""
+    canonical = tmp_path / "canonical" / "src"
+    canonical.mkdir(parents=True)
+    (canonical / "f.c").write_text("int f(void) { return 0; }\n")
+    real_include = tmp_path / "canonical" / "real_include"
+    real_include.mkdir()
+    (real_include / "types.h").write_text("typedef int t;\n")
+    try:
+        (canonical / "include").symlink_to(real_include, target_is_directory=True)
+    except OSError as e:
+        pytest.skip(f"cannot create symlinks: {e}")
+    copy = tmp_path / "session" / "src"
+    shutil.copytree(canonical, copy, ignore=SNAPSHOT_IGNORE)
+    session_file = copy / "f.c"
+    canonical_file = canonical / "f.c"
+    assert find_stray_files(session_file, canonical_file, canonical_file.read_bytes()) == []
+    (copy / "include" / "types.h").unlink()
+    assert find_stray_files(session_file, canonical_file, canonical_file.read_bytes()) == [
+        "deleted:include/types.h"
+    ]
+
+
 def test_the_staging_file_of_a_merge_is_not_a_deleted_file(tmp_path: Path) -> None:
     canonical, session_file = _canonical_and_copy(tmp_path)
     (canonical / f"f.c{MERGE_STAGING_SUFFIX}").write_text("int f(void) { return 0; }\n")
