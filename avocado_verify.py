@@ -411,10 +411,9 @@ def main() -> None:
         log_path = file_path.with_name(f"{file_path.stem}-avocado-verify.jsonl")
         already_done = set()
         log_path.write_text("", encoding="utf-8")  # Fresh run: truncate any prior log.
-        attempts_log_path = file_path.with_name(
-            f"{file_path.stem}{VERIFICATION_ATTEMPTS_LOG_SUFFIX}"
-        )
-        attempts_log_path.write_text("", encoding="utf-8")  # Scope the attempts log to this run.
+        # Scope the canonical-side logs that `_mirror_tool_logs` appends to to this run.
+        for suffix in (VERIFICATION_ATTEMPTS_LOG_SUFFIX, MUTATION_FEEDBACK_LOG_SUFFIX):
+            file_path.with_name(f"{file_path.stem}{suffix}").write_text("", encoding="utf-8")
 
     # Functions the preprocessor removes cannot be verified and are never really called, so they
     # get no session and are taken out of every other function's callees.
