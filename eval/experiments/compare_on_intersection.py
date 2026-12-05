@@ -106,7 +106,7 @@ def _records(path: Path) -> dict[str, tuple[float | None, int, int]]:
         record = json.loads(line)
         if record.get("kind") != "mutation_summary":
             continue
-        name = f"{_benchmark_relative(record['file'])}#{record['function']}"
+        name = f"{_benchmark_relative(record['file'], path.stem)}#{record['function']}"
         if name in out:
             raise SystemExit(f"compare_on_intersection.py: {path} scores {name} twice")
         if record.get("was_mutation_tested"):
@@ -123,25 +123,33 @@ def _records(path: Path) -> dict[str, tuple[float | None, int, int]]:
     return out
 
 
-def _benchmark_relative(file: str) -> str:
+def _benchmark_relative(file: str, stem: str) -> str:
     """Return a score record's source path with the arm's run root removed.
 
     Each arm's specifications live under `<data-dir>/runs/<label>/<run-id>/<benchmark>/`, so the
     same source file has a different path in each arm. Dropping everything before `<benchmark>/`
-    leaves a key that is equal across arms for the same file and distinct for different files. The
-    last `runs/` component followed by at least three more directories is the run root; a path
-    with none is returned unchanged.
+    leaves a key that is equal across arms for the same file and distinct for different files.
+
+    The run root is the `runs/<label>/<run-id>/<benchmark>/` whose components, joined by `-`, are
+    the score file's stem (`<label>-<run-id>-<benchmark>`, as `run_agent_experiment.sh` names it),
+    so a label or benchmark that is itself named `runs` is not taken for the run root. If the
+    score file has been renamed so that no component matches, the last `runs/` component followed
+    by at least three more directories is the run root; a path with none is returned unchanged.
 
     Args:
         file (str): The `file` field of a score record.
+        stem (str): The stem of the score file holding the record.
 
     Returns:
         str: `<benchmark>/<path within the benchmark>`, or `file` if it is not under a run root.
     """
     parts = Path(file).parts
-    for index in range(len(parts) - 5, -1, -1):
-        if parts[index] == "runs":
+    candidates = [index for index in range(len(parts) - 4) if parts[index] == "runs"]
+    for index in reversed(candidates):
+        if "-".join(parts[index + 1 : index + 4]) == stem:
             return "/".join(parts[index + 3 :])
+    if candidates:
+        return "/".join(parts[candidates[-1] + 3 :])
     return file
 
 

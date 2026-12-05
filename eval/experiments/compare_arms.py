@@ -122,9 +122,11 @@ def _run_metrics(
     cannot look better by specifying fewer functions: `unscored` counts functions that were
     annotated but not mutation tested (they did not verify), `unspecified` counts functions the
     harness processed but that carry no contract (the scorer writes no record for them), and both
-    score 0. `functions`/`verified` come from the harness's own run log. A function none of whose
-    mutants was decided (each timed out or failed to compile or instrument) is skipped: its kill
-    score does not measure the spec.
+    score 0. Scores of functions the harness did not process (helpers the agent added) are
+    ignored. `functions`/`verified` come from the last completed run summary in each of the
+    harness's run logs. A function that has no mutants, or none of whose mutants was decided (each
+    timed out or failed to compile or instrument), is skipped: its kill score does not measure the
+    spec.
 
     Args:
         data_dir (Path): Directory holding `<label>-<run-id>-<benchmark>.jsonl` and `runs/`.
@@ -148,31 +150,38 @@ def _run_metrics(
         if not path.is_file():
             # A missing run would otherwise contribute zeros that look measured.
             raise SystemExit(f"compare_arms.py: missing score file for {label} run {run_id}: {path}")
-        # Each (source file, function) the scorer wrote a record for.
-        recorded: set[tuple[str, str]] = set()
+        # Each (source file, function) the scorer wrote a record for, with its (kill score,
+        # killed, decided, kind). The kind is "tested", "unscored", or None for a function that
+        # has no mutants or no decided mutant, which is skipped.
+        recorded: dict[tuple[str, str], tuple[float, int, int, str | None]] = {}
         for line in path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             record = json.loads(line)
             if record.get("kind") != "mutation_summary":
                 continue
-            recorded.add(
-                (_benchmark_relative(record["file"], label, run_id, benchmark), record["function"])
+            key = (
+                _benchmark_relative(record["file"], label, run_id, benchmark),
+                record["function"],
             )
             if record.get("was_mutation_tested"):
                 record_killed = int(record["killed"])
                 record_decided = record_killed + int(record["survived"])
                 if record.get("kill_score") is None or not record_decided:
-                    continue
-                scores.append(float(record["kill_score"]))
-                killed += record_killed
-                decided += record_decided
-                tested += 1
+                    recorded[key] = (0.0, 0, 0, None)
+                else:
+                    recorded[key] = (
+                        float(record["kill_score"]),
+                        record_killed,
+                        record_decided,
+                        "tested",
+                    )
             elif "did not verify" in record.get("metadata", ""):
                 # A function with a spec that does not verify scores nothing; count it so an arm
                 # that leaves specs unverifiable does not look better than one that does not.
-                scores.append(0.0)
-                unscored += 1
+                recorded[key] = (0.0, 0, 0, "unscored")
+            else:
+                recorded[key] = (0.0, 0, 0, None)
 
         # Read only this benchmark's logs, so the agent metrics cover the same functions as the
         # scores.
@@ -187,27 +196,48 @@ def _run_metrics(
         for log in logs:
             source = log.with_name(log.name.removesuffix("-avocado-verify.jsonl") + ".c")
             source_key = source.relative_to(benchmark_dir).as_posix()
+            summary: dict | None = None
             for line in log.read_text(encoding="utf-8").splitlines():
                 if not line.strip():
                     continue
                 record = json.loads(line)
                 if "type" in record:
+                    if record.get("type") == "run_summary" and record.get("status") == "completed":
+                        summary = record
                     continue
                 logged.add((source_key, record["function"]))
-                functions += 1
-                verified += record["outcome"] == "VERIFIED"
+                # Time and cost accrue over every attempt, including those of a resumed run.
                 timed_out_sessions += sum(1 for s in record["claude"] if s.get("timed_out"))
                 agent_ms += sum(
                     timeout_seconds * 1000 if s.get("timed_out") else (s.get("duration_ms") or 0)
                     for s in record["claude"]
                 )
                 cost += float(record.get("total_cost_to_verify_usd") or 0)
+            # The final verdicts come from the harness's last completed run summary, which
+            # accounts for a later caller's merge re-verifying a callee (`reverified`).
+            if summary is None:
+                raise SystemExit(f"compare_arms.py: no completed run summary in {log}")
+            functions += int(summary["total"])
+            verified += int(summary["verified"])
 
-        # The scorer writes a record only for a function that carries a contract. A function the
-        # harness processed but left without one scores 0.
-        missing = logged - recorded
-        scores.extend(0.0 for _ in missing)
-        unspecified += len(missing)
+        # Pool the scores of exactly the functions the harness processed. The scorer also scores
+        # helpers the agent added (`avocado_spec_*`), which are not experiment targets, and it
+        # writes no record for a function that carries no contract; such a function scores 0.
+        for key in sorted(logged):
+            if key not in recorded:
+                scores.append(0.0)
+                unspecified += 1
+                continue
+            score, record_killed, record_decided, kind = recorded[key]
+            if kind is None:
+                continue
+            scores.append(score)
+            killed += record_killed
+            decided += record_decided
+            if kind == "tested":
+                tested += 1
+            else:
+                unscored += 1
 
     return {
         "mean_kill_score": statistics.fmean(scores) if scores else 0.0,

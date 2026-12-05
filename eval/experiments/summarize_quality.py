@@ -15,8 +15,9 @@ Functions that were not mutation tested (did not verify, or had no mutants) are 
 so a treatment cannot look better merely by verifying fewer functions.  So are functions whose
 mutants were all undecided (timed out, failed to compile, or failed instrumentation):  their
 `kill_score` of 0.0 does not mean that a mutant survived, so it is not part of `mean_kill_score`.
-A mutation-tested function's record that lacks a usable `killed`, `survived`, or `kill_score`
-field, as in a truncated or hand-edited file, is skipped with a warning.
+A record that lacks a usable `file` or `function` field, or a mutation-tested function's record
+that lacks a usable `killed`, `survived`, or `kill_score` field, as in a truncated or hand-edited
+file, is skipped with a warning, as is a line that holds a JSON value other than an object.
 
 When several JSONL files are given (e.g. three independent agent runs), a final block reports the
 mean, spread (min..max), and standard deviation of both aggregates and of the counts across files,
@@ -125,25 +126,33 @@ def summarize(path: Path, *, verbose: bool) -> dict[str, float | int | None] | N
             and "untested", or None if the file has no mutation summary records.  The values of
             "mean_kill_score" and "pooled_kill_score" are None if no function has a decided mutant.
     """
-    records = group_by_summary_type(yield_records(str(path))).get(
+    print(f"== {path}")
+    # A line of a truncated or hand-edited file can hold a JSON value that is not an object.
+    objects = []
+    for value in yield_records(str(path)):
+        if isinstance(value, dict):
+            objects.append(value)
+        else:
+            print(f"warning: {path}: skipping a non-object JSON value: {value!r}", file=sys.stderr)
+    records = group_by_summary_type(objects).get(
         SpecificationQualitySummary.SUMMARY_FOR_MUTATION_TESTING, []
     )
-    print(f"== {path}")
     if not records:
         print("  no mutation summary records")
         return None
-    # A record from a truncated or hand-edited file can lack a field that the aggregates need.
-    malformed = [r for r in records if r.get("was_mutation_tested") and not _is_well_formed(r)]
+    # A record from a truncated or hand-edited file can lack a field that the aggregates or the
+    # report need.
+    malformed = [r for r in records if not _is_well_formed(r)]
     for r in malformed:
         print(
             f"warning: {path}: skipping a malformed mutation summary record for "
             f"{r.get('file')}#{r.get('function')}",
             file=sys.stderr,
         )
-    well_formed = [r for r in records if r.get("was_mutation_tested") and _is_well_formed(r)]
-    tested = [r for r in well_formed if _num_decided(r) > 0]
-    undecided = [r for r in well_formed if _num_decided(r) == 0]
-    untested = [r for r in records if not r.get("was_mutation_tested")]
+    well_formed = [r for r in records if _is_well_formed(r)]
+    tested = [r for r in well_formed if r.get("was_mutation_tested") and _num_decided(r) > 0]
+    undecided = [r for r in well_formed if r.get("was_mutation_tested") and _num_decided(r) == 0]
+    untested = [r for r in well_formed if not r.get("was_mutation_tested")]
     scores = [float(r["kill_score"]) for r in tested]
     killed = sum(int(r["killed"]) for r in tested)
     decided = sum(_num_decided(r) for r in tested)
@@ -195,16 +204,22 @@ def _format_score(score: float | None) -> str:
 
 
 def _is_well_formed(record: dict) -> bool:
-    """Return True if the given record has usable "killed", "survived", and "kill_score" fields.
+    """Return True if the given record has the fields that the aggregates and the report use.
 
     Args:
-        record (dict): a mutation-tested function's `mutation_summary` record, as a dict parsed
-            from the JSONL.
+        record (dict): a `mutation_summary` record, as a dict parsed from the JSONL.
 
     Returns:
-        bool: True if "killed" and "survived" are non-negative integers and "kill_score" is a
-            finite number or a string that denotes one.
+        bool: True if "file" and "function" are non-empty strings, "metadata" is absent or a
+            string, and, for a mutation-tested function, "killed" and "survived" are non-negative
+            integers and "kill_score" is a finite number or a string that denotes one.
     """
+    if not all(isinstance(record.get(key), str) and record[key] for key in ("file", "function")):
+        return False
+    if not isinstance(record.get("metadata", ""), str):
+        return False
+    if not record.get("was_mutation_tested"):
+        return True
     counts = (record.get("killed"), record.get("survived"))
     if not all(isinstance(c, int) and not isinstance(c, bool) and c >= 0 for c in counts):
         return False

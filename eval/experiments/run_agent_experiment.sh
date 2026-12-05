@@ -84,6 +84,11 @@ export PATH="${repo_root}/.venv/bin:${PATH}"
 unset VIRTUAL_ENV
 cd "${repo_root}"
 
+# The agent pass must verify against the harness checkout's `stubs/`, which step 3 saves for
+# scoring; an inherited override would make verification and scoring use different stubs. The
+# scoring subshell sets it explicitly to the saved stubs.
+unset AVOCADO_STUBS_DIR
+
 # `claude -p --dangerously-skip-permissions` refuses to run as root unless this is set (README).
 export IS_SANDBOX=1
 
@@ -94,6 +99,9 @@ export IS_SANDBOX=1
 # `stubs/` and `scripts/` before each benchmark and after the last one. It cleans only those two
 # directories -- never the whole checkout, whose untracked `.venv/` the run needs.
 reset_harness() {
+  # Restore both the index and the worktree from HEAD, so a staged change (including a staged new
+  # file, which `git clean` then removes) is discarded too.
+  git -C "${repo_root}" reset -q -- stubs scripts
   git -C "${repo_root}" checkout -- stubs scripts
   git -C "${repo_root}" clean -qfd stubs scripts
 }
@@ -165,10 +173,13 @@ for benchmark_dir in "${benchmark_dirs[@]}"; do
   # Save the stub set this agent pass leaves in the harness checkout (its tracked stubs plus any
   # the agent added), so scoring -- now and any later rescoring by `rescore_run.sh` -- verifies
   # the specifications against the same stubs, whichever checkout the scorer runs from.
+  # Copy into a temporary directory and rename it only once the copy is complete, so an
+  # interrupted copy never leaves a partial snapshot under the final name.
   stubs_dir="${data_dir}/stubs/${label}/${run_id}/${benchmark}"
-  rm -rf -- "${stubs_dir}"
-  mkdir -p "${stubs_dir}"
-  cp -a -- "${repo_root}/stubs/." "${stubs_dir}/"
+  rm -rf -- "${stubs_dir}" "${stubs_dir}.tmp"
+  mkdir -p "${stubs_dir}.tmp"
+  cp -a -- "${repo_root}/stubs/." "${stubs_dir}.tmp/"
+  mv -- "${stubs_dir}.tmp" "${stubs_dir}"
 
   echo "== ${label}/${run_id}/${benchmark}: scoring $(date -u +%FT%TZ)" | tee -a "${time_log}"
   find "${work_dir}" \( -name '*.goto' -o -name '*-callgraph.json' -o -name '*__mutant_*.c' \) -delete
