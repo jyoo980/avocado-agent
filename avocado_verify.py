@@ -1857,6 +1857,32 @@ def _read_function_verdicts(log_path: Path) -> dict[str, tuple[str, str]]:
         stamps[name] = (run, order)
         return True
 
+    def reverified_verdict(result: dict[str, Any]) -> tuple[str, str] | None:
+        """Return the outcome and verdict that a re-verification records, or None if it has none.
+
+        Args:
+            result (dict[str, Any]): One entry of a record's `reverified` field.
+
+        Returns:
+            tuple[str, str] | None: The `(outcome, verdict)` pair, or None if no verdict was
+                recorded.
+        """
+        if result.get("is_function_verified"):
+            return (str(GroundTruthVerificationResult.VERIFIED), "PASS")
+        if result.get("verdict") == VACUOUS_VERDICT:
+            verdict = vacuous_status(result.get("vacuity"))
+            return (str(GroundTruthVerificationResult.VERIFIED), verdict)
+        if result.get("verdict"):
+            return (str(GroundTruthVerificationResult.UNVERIFIED), str(result["verdict"]))
+        return None
+
+    # Committed re-verifications of a function that has no entry yet: function to the run and
+    # ordinal of the re-verification, and its outcome and verdict. A function's own record can be
+    # written after a later merge's re-verification of it, because records are written in the
+    # order sessions finish. Such a re-verification is applied once the function's own record
+    # is read, if it is the later of the two within one run.
+    pending: dict[str, tuple[object, object, tuple[str, str]]] = {}
+
     for record in _read_jsonl_records(log_path):
         if "type" in record:  # terminal run-summary record, not a per-function result
             continue
@@ -1870,26 +1896,47 @@ def _read_function_verdicts(log_path: Path) -> dict[str, tuple[str, str]]:
                 verdict = vacuous_status(cbmc["vacuity"])
             if is_newer(function, run, cbmc.get("order")):
                 verdicts[function] = (outcome, verdict)
+            waiting = pending.pop(function, None)
+            if waiting is not None:
+                waiting_run, waiting_order, waiting_verdict = waiting
+                # The function's own record is later in the log, so the re-verification replaces
+                # it only if both are stamped in the same run and the re-verification is later.
+                previous = stamps.get(function)
+                if (
+                    previous is not None
+                    and previous[0] == waiting_run
+                    and isinstance(waiting_order, int)
+                    and waiting_order > previous[1]
+                ):
+                    stamps[function] = (previous[0], waiting_order)
+                    verdicts[function] = waiting_verdict
         # A record written before re-verifications were marked `committed` says only whether its
         # last merge carried edits; that is the best available guess for such a record.
         kept = bool(_object_field(record, "merge").get("carried"))
         for other, result in _object_field(record, "reverified").items():
-            if other not in verdicts or not isinstance(result, dict):
+            if not isinstance(result, dict):
                 continue
             if not result.get("committed", kept):
                 continue
-            if not is_newer(other, run, result.get("order")):
+            new_verdict = reverified_verdict(result)
+            order = result.get("order")
+            if other not in verdicts:
+                if new_verdict is None:
+                    continue
+                earlier = pending.get(other)
+                if (
+                    earlier is not None
+                    and earlier[0] == run
+                    and isinstance(run, str)
+                    and isinstance(earlier[1], int)
+                    and isinstance(order, int)
+                    and earlier[1] > order
+                ):
+                    continue
+                pending[other] = (run, order, new_verdict)
                 continue
-            if result.get("is_function_verified"):
-                verdicts[other] = (str(GroundTruthVerificationResult.VERIFIED), "PASS")
-            elif result.get("verdict") == VACUOUS_VERDICT:
-                verdict = vacuous_status(result.get("vacuity"))
-                verdicts[other] = (str(GroundTruthVerificationResult.VERIFIED), verdict)
-            elif result.get("verdict"):
-                verdicts[other] = (
-                    str(GroundTruthVerificationResult.UNVERIFIED),
-                    str(result["verdict"]),
-                )
+            if is_newer(other, run, order) and new_verdict is not None:
+                verdicts[other] = new_verdict
     return verdicts
 
 

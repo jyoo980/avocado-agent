@@ -774,6 +774,80 @@ def test_replay_puts_verdicts_of_one_run_in_the_order_the_merges_recorded_them(
     assert avocado_verify._unverified_functions(log) == {}
 
 
+def test_replay_keeps_a_later_reverification_written_before_the_functions_own_record(
+    tmp_path: Path,
+) -> None:
+    log = tmp_path / "run.jsonl"
+    # swap's merge committed an edit to quickSort and recorded it as failing (ordinal 2); swap's
+    # session finished before quickSort's, whose own merge had recorded it as vacuous (ordinal 1).
+    _append_jsonl(
+        log,
+        {
+            "function": "swap",
+            "outcome": "VERIFIED",
+            "cbmc": {"verdict": "PASS", "order": 3},
+            "merge_run": "r",
+            "reverified": {
+                "quickSort": {
+                    "verdict": "FAIL",
+                    "is_function_verified": False,
+                    "committed": True,
+                    "order": 2,
+                }
+            },
+        },
+    )
+    vacuous = {"verdict": "VACUOUS", "vacuity": "end_unreachable", "order": 1}
+    _append_jsonl(
+        log, {"function": "quickSort", "outcome": "VERIFIED", "cbmc": vacuous, "merge_run": "r"}
+    )
+    assert avocado_verify._unverified_functions(log) == {"quickSort": "FAIL"}
+    # A later run's record of the function wins, though its ordinal is smaller.
+    _append_jsonl(
+        log,
+        {
+            "function": "quickSort",
+            "outcome": "VERIFIED",
+            "cbmc": {"verdict": "PASS", "order": 1},
+            "merge_run": "resumed",
+        },
+    )
+    assert avocado_verify._unverified_functions(log) == {}
+
+
+def test_replay_drops_an_earlier_reverification_written_before_the_functions_own_record(
+    tmp_path: Path,
+) -> None:
+    log = tmp_path / "run.jsonl"
+    _append_jsonl(
+        log,
+        {
+            "function": "swap",
+            "outcome": "VERIFIED",
+            "cbmc": {"verdict": "PASS", "order": 2},
+            "merge_run": "r",
+            "reverified": {
+                "quickSort": {
+                    "verdict": "FAIL",
+                    "is_function_verified": False,
+                    "committed": True,
+                    "order": 1,
+                }
+            },
+        },
+    )
+    _append_jsonl(
+        log,
+        {
+            "function": "quickSort",
+            "outcome": "VERIFIED",
+            "cbmc": {"verdict": "PASS", "order": 3},
+            "merge_run": "r",
+        },
+    )
+    assert avocado_verify._unverified_functions(log) == {}
+
+
 def test_replay_follows_each_reverifications_commitment_not_the_last_merge(
     tmp_path: Path,
 ) -> None:
