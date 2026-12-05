@@ -34,8 +34,12 @@ clean:
 	find . \( -name '*.goto' -o -name '*callgraph.json' -o -name '*.jsonl' \) -delete
 	find . -type d -name '__pycache__' -exec rm -rf {} +
 
-# Delete artifacts from mutation testing runs.
-# The globs use the markers in `MUTANT_MARKERS` in `eval/mutants/util.py`.
+# Delete artifacts from mutation testing runs: generated mutant sources, whose names have the form
+# `<stem>__<marker>_[<function>_]<index>[-<attempt>].c`, and their run logs and call graphs.
+# The markers are those in `MUTANT_MARKERS` in `eval/mutants/util.py`.
+MUTANT_MARKER_GLOBS = '*__mutant_*[0-9]' '*__clause_drop_*[0-9]'
+MUTANT_ARTIFACT_SUFFIXES = .c -cbmc-runs.jsonl -callgraph.json
 clean-mutants:
-	find . \( -name '*.goto' -o -name '*__mutant_*.c' \) -delete
-	find . \( -name '*.goto' -o -name '*__clause_drop_*.c' \) -delete
+	find . \( -name '*.goto' \
+	  $(foreach marker,$(MUTANT_MARKER_GLOBS),$(foreach suffix,$(MUTANT_ARTIFACT_SUFFIXES),-o -name $(marker)$(suffix))) \
+	  \) -type f -delete
