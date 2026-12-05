@@ -151,6 +151,11 @@ _CANONICAL_LOCK = threading.Lock()
 # Serialises appends to the run log and the canonical-side attempts log from worker threads.
 _RUN_LOG_LOCK = threading.Lock()
 
+# Suffixes of the canonical-side tool logs that `_mirror_tool_logs` appends to. `main` removes a
+# suffix when a fresh run cannot clear the old log, so this run's records are not mixed with old
+# ones. It is changed only before any session starts.
+_MIRRORED_LOG_SUFFIXES = [VERIFICATION_ATTEMPTS_LOG_SUFFIX, MUTATION_FEEDBACK_LOG_SUFFIX]
+
 # Sets the max number of times a session is re-run when it initially ends without a verification
 # attempt (i.e., a CBMC execution). A session that fails with a non-timeout error does not count
 # toward this value.
@@ -412,8 +417,15 @@ def main() -> None:
         already_done = set()
         log_path.write_text("", encoding="utf-8")  # Fresh run: truncate any prior log.
         # Scope the canonical-side logs that `_mirror_tool_logs` appends to to this run.
-        for suffix in (VERIFICATION_ATTEMPTS_LOG_SUFFIX, MUTATION_FEEDBACK_LOG_SUFFIX):
-            file_path.with_name(f"{file_path.stem}{suffix}").write_text("", encoding="utf-8")
+        # They are only for post-hoc analysis, so failing to clear one does not stop the run; that
+        # log is then not mirrored to.
+        for suffix in list(_MIRRORED_LOG_SUFFIXES):
+            tool_log = file_path.with_name(f"{file_path.stem}{suffix}")
+            try:
+                tool_log.write_text("", encoding="utf-8")
+            except OSError as e:
+                logger.warning(f"Cannot clear {tool_log} ({e}); not writing to it in this run")
+                _MIRRORED_LOG_SUFFIXES.remove(suffix)
 
     # Functions the preprocessor removes cannot be verified and are never really called, so they
     # get no session and are taken out of every other function's callees.
@@ -1377,7 +1389,7 @@ def _mirror_tool_logs(session: _Session, canonical_file: Path) -> None:
         session (_Session): The finished session.
         canonical_file (Path): Absolute path to the canonical source file.
     """
-    for suffix in (VERIFICATION_ATTEMPTS_LOG_SUFFIX, MUTATION_FEEDBACK_LOG_SUFFIX):
+    for suffix in _MIRRORED_LOG_SUFFIXES:
         source_log = session.file.with_name(f"{session.file.stem}{suffix}")
         target_log = canonical_file.with_name(f"{canonical_file.stem}{suffix}")
         try:
