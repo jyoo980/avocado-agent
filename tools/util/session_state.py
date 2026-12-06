@@ -109,6 +109,9 @@ def find_stray_files(session_file: Path, canonical_file: Path, fork_base: bytes)
     target `foo_impl.c` of a canonical source file `foo.c -> foo_impl.c`. Merges of other sessions
     write that file, so it is compared to `fork_base` instead.
 
+    A symbolic link in the copy that leads back to a directory enclosing it, such as `a -> .`, is
+    not followed; it is reported as added, unless the canonical directory has the same cycle.
+
     Args:
         session_file (Path): The session's private copy of the source file.
         canonical_file (Path): The canonical source file, in the canonical source directory.
@@ -121,7 +124,10 @@ def find_stray_files(session_file: Path, canonical_file: Path, fork_base: bytes)
     session_dir = session_file.parent
     canonical_dir = canonical_file.parent
     session_relative = session_file.relative_to(session_dir)
-    for relative in sorted(_snapshot_files(session_dir)):
+    session_files, session_cycles = _snapshot_files(session_dir)
+    canonical_files, canonical_cycles = _snapshot_files(canonical_dir)
+    stray.extend(f"added:{relative}" for relative in session_cycles - canonical_cycles)
+    for relative in sorted(session_files):
         if relative == session_relative:
             continue
         path = session_dir / relative
@@ -136,34 +142,63 @@ def find_stray_files(session_file: Path, canonical_file: Path, fork_base: bytes)
             stray.append(f"modified:{relative}")
     stray.extend(
         f"deleted:{relative}"
-        for relative in sorted(_snapshot_files(canonical_dir))
+        for relative in sorted(canonical_files)
         if relative != session_relative and not (session_dir / relative).is_file()
     )
     return sorted(stray, key=lambda entry: entry.partition(":")[2])
 
 
-def _snapshot_files(directory: Path) -> list[Path]:
-    """Return the files under `directory` that a snapshot copies, relative to `directory`.
+def _snapshot_files(directory: Path) -> tuple[list[Path], set[Path]]:
+    """Return the files under `directory` that a snapshot copies, and the cyclic directory links.
 
     A file is left out when `SNAPSHOT_IGNORE` leaves out its name or the name of any directory
     between `directory` and it, as `shutil.copytree` does when it copies a snapshot. Like
     `shutil.copytree`, this follows symbolic links to directories, and it does not descend into a
     directory that `SNAPSHOT_IGNORE` leaves out.
 
+    Unlike `shutil.copytree`, it does not descend into a directory that is the same directory as
+    one enclosing it on the current path, such as the target of a link `a -> .`; `os.walk` does not
+    detect such cycles, and following them could enumerate files without bound.
+
     Args:
         directory (Path): A source directory or a session's copy of one.
 
     Returns:
-        list[Path]: Relative paths, in no particular order.
+        tuple[list[Path], set[Path]]: The relative paths of the files, in no particular order, and
+            the relative paths of the directories not descended into because they would close a
+            cycle.
     """
     files: list[Path] = []
+    cycles: set[Path] = set()
+    root = os.stat(directory)
+    # For each directory still to be visited, the identities of it and the directories enclosing
+    # it on its path from `directory`.
+    ancestors: dict[str, frozenset[tuple[int, int]]] = {
+        os.fspath(directory): frozenset({(root.st_dev, root.st_ino)})
+    }
     for dirpath, dirnames, filenames in os.walk(directory, followlinks=True):
+        enclosing = ancestors.pop(dirpath)
         ignored = SNAPSHOT_IGNORE(dirpath, [*dirnames, *filenames])
-        dirnames[:] = [name for name in dirnames if name not in ignored]
         parent = Path(dirpath)
+        kept = []
+        for name in dirnames:
+            if name in ignored:
+                continue
+            child = os.path.join(dirpath, name)
+            try:
+                status = os.stat(child)
+            except OSError:
+                continue
+            identity = (status.st_dev, status.st_ino)
+            if identity in enclosing:
+                cycles.add((parent / name).relative_to(directory))
+                continue
+            ancestors[child] = enclosing | {identity}
+            kept.append(name)
+        dirnames[:] = kept
         files.extend(
             (parent / name).relative_to(directory)
             for name in filenames
             if name not in ignored and (parent / name).is_file()
         )
-    return files
+    return files, cycles

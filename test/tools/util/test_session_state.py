@@ -83,6 +83,24 @@ def test_a_file_deleted_beneath_a_symlinked_directory_is_stray(tmp_path: Path) -
     ]
 
 
+def test_a_symlink_cycle_in_the_copy_is_added_and_not_followed(tmp_path: Path) -> None:
+    """Links back to an enclosing directory are reported once, not walked without bound."""
+    canonical, session_file = _canonical_and_copy(tmp_path)
+    copy = session_file.parent
+    try:
+        (copy / "a").symlink_to(".", target_is_directory=True)
+        (copy / "b").symlink_to(".", target_is_directory=True)
+        (copy / "sub" / "up").symlink_to("..", target_is_directory=True)
+    except OSError as e:
+        pytest.skip(f"cannot create symlinks: {e}")
+    canonical_file = canonical / "f.c"
+    assert find_stray_files(session_file, canonical_file, canonical_file.read_bytes()) == [
+        "added:a",
+        "added:b",
+        "added:sub/up",
+    ]
+
+
 def test_the_staging_file_of_a_merge_is_not_a_deleted_file(tmp_path: Path) -> None:
     canonical, session_file = _canonical_and_copy(tmp_path)
     (canonical / f"f.c{MERGE_STAGING_SUFFIX}").write_text("int f(void) { return 0; }\n")
