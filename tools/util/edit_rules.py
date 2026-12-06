@@ -14,7 +14,9 @@ A session's job is to add specifications. `check_edits` compares the session's f
 4. New names carry the reserved prefix and do not already exist in the file. That holds for
    every name a new item introduces, in every branch of its conditionals: each declarator, tag
    and enumerator of a declaration, each header of a definition and each tag or enumerator its
-   return type defines, and each macro that a `#define` inside an item names. The dead first
+   return type defines, and each macro that a `#define` inside an item names. A tag counts where
+   the item gives it a body; a bodiless tag, as in `struct S *p;`, may refer to a type declared
+   in a header, which this check does not see, so it is not taken for a new name. The dead first
    branch of an `#if 0` is exempt: it is never compiled, so its names cannot clash with
    anything (rule 5 still applies to it). No new function is defined
    twice where both definitions are compiled together. No new `#undef`, `#pragma` or
