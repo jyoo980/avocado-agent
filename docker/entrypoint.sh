@@ -51,4 +51,13 @@ while :; do
   wait "$child" || status=$?
   kill -0 "$child" 2>/dev/null || break
 done
+# If a signal interrupted the last `wait` (which then returns a status above 128) and the command
+# exited before `kill -0`, then `status` is not the command's. Wait again to collect the command's
+# own status. If the last `wait` already collected it (for example, 143 when SIGTERM killed the
+# command), then this `wait` fails with 127, and `status` is kept.
+if [ "$status" -gt 128 ]; then
+  final=0
+  wait "$child" || final=$?
+  [ "$final" -eq 127 ] || status=$final
+fi
 exit "$status"
