@@ -12,7 +12,8 @@
 # `<data-dir>/<label>-<run-id>-<benchmark>.jsonl`. AVOCADO_DATA_DIR defaults to this checkout's
 # `avocado-experimental-data`. The scorer uses the stubs `run_agent_experiment.sh` saved in
 # `<data-dir>/stubs/<label>/<run-id>/<benchmark>/`; for a run saved before that existed, it warns
-# and falls back to this checkout's `stubs/`.
+# and falls back to this checkout's `stubs/`. If the run was interrupted while saving the stubs
+# (only `<benchmark>.tmp` exists), it stops so the partial snapshot can be recovered.
 set -euo pipefail
 
 if [ "$#" -lt 3 ]; then
@@ -37,12 +38,16 @@ for benchmark in "$@"; do
   find "${work_dir}" \( -name '*.goto' -o -name '*-callgraph.json' -o -name '*__mutant_*' \) -delete
   echo "== rescoring ${label}/${run_id}/${benchmark}"
   # Score against the stubs the run's agent pass left behind, as the original scoring did.
-  # `run_agent_experiment.sh` copies the stubs into `<stubs_dir>.tmp` and renames it, so
-  # `<stubs_dir>` is always complete; a leftover `.tmp` is a partial copy from an interrupted run.
+  # `run_agent_experiment.sh` removes any old snapshot, copies the stubs into `<stubs_dir>.tmp`, and
+  # renames it, so `<stubs_dir>` is always complete. A `.tmp` without `<stubs_dir>` means that run
+  # was interrupted while saving the stubs: the copy may be partial or complete, and the
+  # checkout's `stubs/` may lack stubs the agent added, so stop and leave it for recovery.
   stubs_dir="${data_dir}/stubs/${label}/${run_id}/${benchmark}"
-  if [ -e "${stubs_dir}.tmp" ]; then
-    echo "$0: removing ${stubs_dir}.tmp, a partial stub snapshot left by an interrupted run" >&2
-    rm -rf -- "${stubs_dir}.tmp"
+  if [ -e "${stubs_dir}.tmp" ] && [ ! -e "${stubs_dir}" ]; then
+    echo "$0: ${stubs_dir}.tmp exists but ${stubs_dir} does not: the run was interrupted while" \
+      "saving its stubs. Check that ${stubs_dir}.tmp is complete and rename it to ${stubs_dir}," \
+      "or rerun the benchmark." >&2
+    exit 1
   fi
   if [ -d "${stubs_dir}" ]; then
     export AVOCADO_STUBS_DIR="${stubs_dir}"
