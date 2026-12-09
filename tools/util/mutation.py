@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed, wait
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass, field
 from functools import cache, partial
 from pathlib import Path
@@ -372,10 +372,26 @@ def generate_mutants_and_compute_score(
             # interrupted), the `finally` below still cancels and waits for those already submitted
             # before their mutant files are removed.
             for index, (path, mutant) in enumerate(paths_to_mutants.items()):
-                future = executor.submit(
-                    _verify_mutant, path, mutant, include_dirs, call_graph, mutant_timeout_sec
-                )
-                future_to_index[future] = index
+                # `submit` can queue the task and then raise (when it fails to start a worker
+                # thread), leaving a task that an existing worker may run but whose future is
+                # never returned, so the cleanup below could not wait for it. The gate keeps the
+                # task from touching its mutant file until its future is recorded; if that never
+                # happens, the `finally` closes the gate and the task does nothing.
+                gate = _SubmissionGate()
+                try:
+                    future = executor.submit(
+                        _verify_mutant_when_permitted,
+                        gate,
+                        path,
+                        mutant,
+                        include_dirs,
+                        call_graph,
+                        mutant_timeout_sec,
+                    )
+                    future_to_index[future] = index
+                    gate.open()
+                finally:
+                    gate.close()
             for done, future in enumerate(as_completed(future_to_index), start=1):
                 mutant_vresults[future_to_index[future]] = future.result()
                 _print_mutation_progress(done, total, [r for r in mutant_vresults if r is not None])
@@ -383,10 +399,11 @@ def generate_mutants_and_compute_score(
             # If we exit early (an unexpected error or a Ctrl-C), stop launching this function's
             # mutants that haven't started yet rather than kicking off more 10-minute CBMC runs,
             # then wait for its in-flight runs to drain before their mutant files are removed.
-            # The pool is shared with other functions, so it is not shut down.
-            for future in future_to_index:
-                future.cancel()
-            wait(future_to_index)
+            # The pool is shared with other functions, so it is not shut down. Only the futures
+            # that could not be cancelled are waited for: `wait` does not treat a cancelled future
+            # as done until a worker dequeues it, which could be after other functions' queued
+            # mutants have run.
+            wait([future for future in future_to_index if not future.cancel()])
     finally:
         if not keep_artifacts:
             for path in paths_to_mutants:
@@ -509,6 +526,67 @@ def _aggregate_mutation_score(
         kill_score=round(kill_rate, 4),
         results=mutant_vresults,
     )
+
+
+class _SubmissionGate:
+    """Decide whether a submitted mutant task may run, once its submitter has recorded its future.
+
+    The submitter calls `open` once the task's future is recorded, and then `close`
+    unconditionally; `close` after `open` has no effect. The task calls `wait`, which blocks
+    until one of them has been called.
+    """
+
+    def __init__(self) -> None:
+        """Create a gate on which neither `open` nor `close` has been called."""
+        self._decided = threading.Event()
+        self._may_run = False
+
+    def open(self) -> None:
+        """Permit the task to run."""
+        self._may_run = True
+        self._decided.set()
+
+    def close(self) -> None:
+        """Forbid the task to run, unless `open` has already been called."""
+        self._decided.set()
+
+    def wait(self) -> bool:
+        """Wait until `open` or `close` has been called.
+
+        Returns:
+            bool: True iff the task may run.
+        """
+        self._decided.wait()
+        return self._may_run
+
+
+def _verify_mutant_when_permitted(
+    gate: _SubmissionGate,
+    mutant_path: Path,
+    mutant: Mutant,
+    include_dirs: list[str] | None,
+    call_graph: CallGraph,
+    timeout_sec: int,
+) -> MutantVerificationResult:
+    """Call `_verify_mutant` once `gate` permits it.
+
+    Args:
+        gate (_SubmissionGate): Decides whether the mutant may be verified.
+        mutant_path (Path): The file that holds the mutated source.
+        mutant (Mutant): The mutant.
+        include_dirs (list[str] | None): Include directories, which are forwarded to `run_cbmc()`.
+        call_graph (CallGraph): The original function's call graph.
+        timeout_sec (int): Per-subprocess CBMC timeout for this mutant's pipeline.
+
+    Returns:
+        MutantVerificationResult: The result of verifying the mutant.
+
+    Raises:
+        CancelledError: If `gate` forbids verifying the mutant, whose file may already be gone.
+    """
+    if not gate.wait():
+        raise CancelledError
+    return _verify_mutant(mutant_path, mutant, include_dirs, call_graph, timeout_sec)
 
 
 def _verify_mutant(
