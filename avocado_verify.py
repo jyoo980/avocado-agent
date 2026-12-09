@@ -60,9 +60,9 @@ from tools.run_cbmc_and_mutation_testing import (
     verify_function,
 )
 from tools.util import (
-    autodetect_include_dirs,
     get_in_file_callees_for,
     get_in_file_callers_of,
+    get_include_dirs,
     resolve_parent,
     run_command,
 )
@@ -150,6 +150,11 @@ _CANONICAL_LOCK = threading.Lock()
 
 # Serialises appends to the run log and the canonical-side attempts log from worker threads.
 _RUN_LOG_LOCK = threading.Lock()
+
+# Suffixes of the canonical-side tool logs that `_mirror_tool_logs` appends to. `main` removes a
+# suffix when a fresh run cannot clear the old log, so this run's records are not mixed with old
+# ones. It is changed only before any session starts.
+_MIRRORED_LOG_SUFFIXES = [VERIFICATION_ATTEMPTS_LOG_SUFFIX, MUTATION_FEEDBACK_LOG_SUFFIX]
 
 # Sets the max number of times a session is re-run when it initially ends without a verification
 # attempt (i.e., a CBMC execution). A session that fails with a non-timeout error does not count
@@ -385,15 +390,14 @@ def main() -> None:
         parser.error("--jobs must be at least 1.")
 
     # A symlinked file is not followed. Therefore, it is compiled, and its mutants are written, in
-    # the directory that contains the symlink, which is also where `autodetect_include_dirs` looks
-    # for the `include/` directory.
+    # the directory that contains the symlink, which is also where `get_include_dirs` looks for
+    # the `include/` directory.
     file_path = resolve_parent(args.file)
     if not file_path.is_file():
         logger.error(f"No such file: {file_path}")
         sys.exit(1)
 
-    if include_dirs := autodetect_include_dirs(str(file_path)):
-        logger.info(f"[auto-include] using {include_dirs}")
+    include_dirs = get_include_dirs(str(file_path), [], auto_include=True)
 
     path_to_call_graph = construct_call_graph(str(file_path))
     call_graph = CallGraph(json.loads(Path(path_to_call_graph).read_text(encoding="utf-8")))
@@ -412,10 +416,16 @@ def main() -> None:
         log_path = file_path.with_name(f"{file_path.stem}-avocado-verify.jsonl")
         already_done = set()
         log_path.write_text("", encoding="utf-8")  # Fresh run: truncate any prior log.
-        attempts_log_path = file_path.with_name(
-            f"{file_path.stem}{VERIFICATION_ATTEMPTS_LOG_SUFFIX}"
-        )
-        attempts_log_path.write_text("", encoding="utf-8")  # Scope the attempts log to this run.
+        # Scope the canonical-side logs that `_mirror_tool_logs` appends to to this run.
+        # They are only for post-hoc analysis, so failing to clear one does not stop the run; that
+        # log is then not mirrored to.
+        for suffix in list(_MIRRORED_LOG_SUFFIXES):
+            tool_log = file_path.with_name(f"{file_path.stem}{suffix}")
+            try:
+                tool_log.write_text("", encoding="utf-8")
+            except OSError as e:
+                logger.warning(f"Cannot clear {tool_log} ({e}); not writing to it in this run")
+                _MIRRORED_LOG_SUFFIXES.remove(suffix)
 
     # Functions the preprocessor removes cannot be verified and are never really called, so they
     # get no session and are taken out of every other function's callees.
@@ -1379,7 +1389,7 @@ def _mirror_tool_logs(session: _Session, canonical_file: Path) -> None:
         session (_Session): The finished session.
         canonical_file (Path): Absolute path to the canonical source file.
     """
-    for suffix in (VERIFICATION_ATTEMPTS_LOG_SUFFIX, MUTATION_FEEDBACK_LOG_SUFFIX):
+    for suffix in _MIRRORED_LOG_SUFFIXES:
         source_log = session.file.with_name(f"{session.file.stem}{suffix}")
         target_log = canonical_file.with_name(f"{canonical_file.stem}{suffix}")
         try:
