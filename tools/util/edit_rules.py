@@ -1165,17 +1165,44 @@ def _code_text(raw: bytes) -> bytes:
     different `_code_text` differ only in their contracts. Formatting alone, such as
     `return(0);` versus `return (0);`, makes no difference.
 
+    In a preprocessor directive, spacing can matter: `#define F(x) (x)` defines a function-like
+    macro and `#define F (x) (x)` an object-like one. So within a directive, as in
+    `_normalize_directive`, two tokens are separated by a space only if whitespace or a comment
+    separates them in `raw`.
+
     Args:
         raw (bytes): The item's bytes.
 
     Returns:
         bytes: The normalized text.
     """
-    return " ".join(
-        match.group()
-        for match in _TOKEN.finditer(raw.decode("latin-1"))
-        if match.lastgroup not in ("space", "newline", "comment")
-    ).encode("latin-1")
+    parts: list[str] = []
+    at_line_start = True
+    in_directive = False
+    after_hash = False
+    separated = False
+    for match in _TOKEN.finditer(raw.decode("latin-1")):
+        kind = match.lastgroup
+        if kind == "newline":
+            at_line_start = True
+            in_directive = False
+            separated = True
+            continue
+        if kind in ("space", "comment"):
+            separated = True
+            continue
+        text = match.group()
+        starts_directive = at_line_start and text == "#"
+        # `# define` and `#define` are the same directive, so the `#` is never followed by a
+        # space.
+        if parts and not after_hash and (separated or not in_directive or starts_directive):
+            parts.append(" ")
+        parts.append(text)
+        in_directive = in_directive or starts_directive
+        after_hash = starts_directive
+        at_line_start = False
+        separated = False
+    return "".join(parts).encode("latin-1")
 
 
 def _without_comments(text: bytes) -> bytes:

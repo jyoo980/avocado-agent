@@ -408,6 +408,38 @@ def test_a_new_name_two_sessions_both_add() -> None:
     assert "macro:AVOCADO_SPEC_SWAP_N is already defined differently" in report.reason
 
 
+def test_code_text_keeps_the_spacing_that_matters_in_a_directive() -> None:
+    code_text = edit_rules._code_text
+    assert code_text(b"#define F(x) (x)") != code_text(b"#define F (x) (x)")
+    assert code_text(b"#  define  F(x)   /* c */ (x)") == code_text(b"#define F(x) (x)")
+    assert code_text(b"int f( int x ){\n#define A(y) y\nreturn(x);}") == code_text(
+        b"int f(int x) {\n#  define A(y) y\n  return (x);\n}"
+    )
+    assert code_text(b"int f(int x) {\n#define A(y) y\n}") != code_text(
+        b"int f(int x) {\n#define A (y) y\n}"
+    )
+
+
+def test_a_function_like_and_an_object_like_macro_of_one_name_clash() -> None:
+    function_like = b"#define AVOCADO_SPEC_SWAP_N(x) (x)\n"
+    object_like = b"#define AVOCADO_SPEC_SWAP_N (x) (x)\n"
+    canonical, report = merge_copy(
+        canonical=BASE,
+        snapshot=_swap_session_copy().replace(SWAP_HELPER, function_like),
+        fork_base=BASE,
+        function="swap",
+    )
+    assert report.merged
+    other = BASE.replace(
+        b"int clamp(int v)\n{", object_like + b"int clamp(int v)\n" + CLAMP_CONTRACT + b"{"
+    )
+    merged, report = merge_copy(
+        canonical=canonical, snapshot=other, fork_base=BASE, function="clamp"
+    )
+    assert not report.merged and merged == canonical
+    assert "macro:AVOCADO_SPEC_SWAP_N is already defined differently" in report.reason
+
+
 def test_frozen_functions_are_the_other_live_sessions_and_not_their_callees() -> None:
     assert frozen_functions_for("partition", {"partition"}) == set()
     assert frozen_functions_for("other", {"other", "partition"}) == {"partition"}
