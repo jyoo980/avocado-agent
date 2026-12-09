@@ -1558,7 +1558,8 @@ def run_goto_cc(
     Args:
         function (str): The function used as the goto-binary entry point.
         file_path (str): Path to the C file to compile. A relative path is relative to the
-            caller's working directory, even when `cwd` is given.
+            caller's working directory, even when `cwd` is given. A symlink is not followed, so a
+            quoted `#include` is looked up in the directory that contains the symlink.
         include_dirs (list[str] | None): Directories forwarded as `-I` flags. Relative paths are
             relative to the caller's working directory, even when `cwd` is given.
         cwd (str | None): Working directory for the subprocess; the `<function>.goto` output
@@ -1570,7 +1571,9 @@ def run_goto_cc(
             `_GOTO_CC_TIMEOUT_SEC` seconds.
     """
     if cwd is not None:
-        file_path = str(Path(file_path).resolve())
+        # As in `run_cbmc`, a symlinked source file is not followed, so a quoted `#include` is
+        # looked up in the directory that contains the symlink.
+        file_path = str(resolve_parent(file_path))
         include_dirs = [str(Path(d).resolve()) for d in include_dirs or []]
     compilation_command = _get_goto_cc_command(function, file_path, include_dirs=include_dirs)
     return run_shell_command(compilation_command, _GOTO_CC_TIMEOUT_SEC, cwd=cwd)
