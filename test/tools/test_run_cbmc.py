@@ -514,6 +514,26 @@ def test_run_cbmc_compiles_a_symlinked_source_with_the_headers_beside_the_symlin
     assert result.failed_step is not CbmcStep.GOTO_CC, result.response
 
 
+def test_compile_with_goto_cc_in_another_directory_keeps_the_headers_beside_a_symlink(
+    tmp_path: Path,
+) -> None:
+    # The target of the symlink has no `seven.h` beside it; the symlink does.
+    target = tmp_path / "elsewhere" / "seven.c"
+    target.parent.mkdir()
+    target.write_text('#include "seven.h"\nint seven(void) { return SEVEN; }\n', encoding="utf-8")
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "seven.h").write_text("#define SEVEN 7\n", encoding="utf-8")
+    src = project / "seven.c"
+    try:
+        src.symlink_to(target)
+    except OSError as e:
+        pytest.skip(f"cannot create symlinks: {e}")
+    work_dir = tmp_path / "cwd"
+    work_dir.mkdir()
+    assert compile_with_goto_cc("seven", str(src), cwd=str(work_dir)) == 0
+
+
 def test_a_result_records_the_pipeline_variant_that_produced_it(
     tmp_path: Path, monkeypatch
 ) -> None:
