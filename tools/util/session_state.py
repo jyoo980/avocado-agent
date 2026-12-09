@@ -170,28 +170,28 @@ def _snapshot_files(directory: Path) -> tuple[list[Path], set[Path]]:
     """
     files: list[Path] = []
     cycles: set[Path] = set()
-    root = os.stat(directory)
+    root = directory.stat()
     # For each directory still to be visited, the identities of it and the directories enclosing
     # it on its path from `directory`.
-    ancestors: dict[str, frozenset[tuple[int, int]]] = {
-        os.fspath(directory): frozenset({(root.st_dev, root.st_ino)})
+    ancestors: dict[Path, frozenset[tuple[int, int]]] = {
+        directory: frozenset({(root.st_dev, root.st_ino)})
     }
     for dirpath, dirnames, filenames in os.walk(directory, followlinks=True):
-        enclosing = ancestors.pop(dirpath)
-        ignored = SNAPSHOT_IGNORE(dirpath, [*dirnames, *filenames])
         parent = Path(dirpath)
+        enclosing = ancestors.pop(parent)
+        ignored = SNAPSHOT_IGNORE(dirpath, [*dirnames, *filenames])
         kept = []
         for name in dirnames:
             if name in ignored:
                 continue
-            child = os.path.join(dirpath, name)
+            child = parent / name
             try:
-                status = os.stat(child)
+                status = child.stat()
             except OSError:
                 continue
             identity = (status.st_dev, status.st_ino)
             if identity in enclosing:
-                cycles.add((parent / name).relative_to(directory))
+                cycles.add(child.relative_to(directory))
                 continue
             ancestors[child] = enclosing | {identity}
             kept.append(name)
