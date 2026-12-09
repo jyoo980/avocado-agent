@@ -286,9 +286,10 @@ case "$RUNNER" in
     echo "run-isolated: file: $TARGET"
     COMMAND=(avocado-verify --file "$TARGET")
     # The driver names its log by Python's Path.stem, which drops an extension only from the
-    # basename, so a dot in a directory name (e.g. /app/lz4-1.9/lib) is kept.
+    # basename, so a dot in a directory name (e.g. /app/lz4-1.9/lib) is kept, and only at a dot
+    # that is neither its first nor its last character (`a.b.` keeps its final dot).
     TARGET_STEM="$TARGET"
-    case "$(basename "$TARGET" | sed 's/^\.//')" in *.?*) TARGET_STEM="${TARGET%.*}" ;; esac
+    case "$(basename -- "$TARGET")" in ?*.*[!.]) TARGET_STEM="${TARGET%.*}" ;; esac
     VERIFY_LOG="$TARGET_STEM-avocado-verify.jsonl"
     if [ -n "$RESUME" ]; then
       COMMAND+=(--resume-from "$VERIFY_LOG")
