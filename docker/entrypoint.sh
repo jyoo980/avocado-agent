@@ -36,19 +36,31 @@ export PATH=/app/.venv/bin:$PATH
 # this shell's process group), so forward those only when there is no terminal.
 env --default-signal=INT,QUIT "$@" <&0 &
 child=$!
-forward() { kill -s "$1" "$child" 2>/dev/null || true; }
-trap 'forward TERM' TERM
-trap 'forward HUP' HUP
+# A trapped signal makes `wait` return early, with 128 plus the signal's number rather than the
+# command's status. A handler runs only after `wait` returns, so if the command still exists when
+# the handler runs, `wait` was interrupted and must be repeated to collect the command's status;
+# otherwise `wait` has already collected it. Check before forwarding the signal, which might make
+# the command exit before any later check.
+on_signal() {
+  if kill -0 "$child" 2>/dev/null; then
+    interrupted=1
+    if [ -n "$1" ]; then
+      kill -s "$1" "$child" 2>/dev/null || true
+    fi
+  fi
+}
+trap 'on_signal TERM' TERM
+trap 'on_signal HUP' HUP
 if [ -t 0 ]; then
-  trap : INT QUIT
+  trap 'on_signal ""' INT QUIT
 else
-  trap 'forward INT' INT
-  trap 'forward QUIT' QUIT
+  trap 'on_signal INT' INT
+  trap 'on_signal QUIT' QUIT
 fi
-# `wait` returns early when a trapped signal arrives; keep waiting until the command has exited.
 while :; do
+  interrupted=0
   status=0
   wait "$child" || status=$?
-  kill -0 "$child" 2>/dev/null || break
+  [ "$interrupted" -eq 1 ] || break
 done
 exit "$status"
