@@ -8,7 +8,10 @@ rechecks.
 
 from __future__ import annotations
 
+import filecmp
+import os
 import shutil
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from eval.mutants.util import MUTANT_MARKERS
@@ -16,18 +19,22 @@ from tools.run_cbmc import VACUOUS_VERDICT
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
-    from pathlib import Path
 
 # Suffix of the directory beside the canonical file in which the harness keeps the transcripts of
 # the sessions it had to stop at the session timeout.
 TRANSCRIPTS_DIR_SUFFIX = "-avocado-transcripts"
 
+# Suffix of the file beside the canonical file into which a merge writes the merged source before
+# it atomically replaces the canonical file with it. The file exists only while a merge commits.
+MERGE_STAGING_SUFFIX = ".avocado-merge"
+
 # What is left out when the source directory is copied for a session or a ground-truth run, and
 # what is not counted as an edit by the agent: the harness's and the tool's own logs, state and
 # caches (including the compile-failure log the tool writes into whatever directory the agent runs
-# it from), kept session transcripts, CBMC intermediates, mutant sources, and the folder metadata
-# macOS writes whenever a directory is opened in Finder. Each copy then starts clean and, in
-# particular, gets its own `<stem>-verification-attempts.jsonl`.
+# it from), kept session transcripts, CBMC intermediates, mutant sources, the staging file of a
+# merge that is committing, and the folder metadata macOS writes whenever a directory is opened in
+# Finder. Each copy then starts clean and, in particular, gets its own
+# `<stem>-verification-attempts.jsonl`.
 SNAPSHOT_IGNORE = shutil.ignore_patterns(
     ".git",
     ".DS_Store",
@@ -37,6 +44,7 @@ SNAPSHOT_IGNORE = shutil.ignore_patterns(
     f"*{TRANSCRIPTS_DIR_SUFFIX}",
     *(f"*__{marker}_*.c" for marker in MUTANT_MARKERS),
     "mutation_compile_failures.log",
+    f"*{MERGE_STAGING_SUFFIX}",
 )
 
 
@@ -88,15 +96,21 @@ def rechecked_on_change(verified: Iterable[str], unverified: Mapping[str, str]) 
 
 
 def find_stray_files(session_file: Path, canonical_file: Path, fork_base: bytes) -> list[str]:
-    """Return the files other than the source file that were added or changed in a session copy.
+    """Return the files other than the source file that were added, changed or deleted in a copy.
 
     Headers, other sources and new files in the private copy are never merged. A file is compared
     to the canonical directory's copy of it, which no session writes; logs, caches, CBMC
-    intermediates and mutant sources (`SNAPSHOT_IGNORE`) do not count.
+    intermediates and mutant sources (`SNAPSHOT_IGNORE`), and everything inside a directory that
+    `SNAPSHOT_IGNORE` leaves out, do not count. A file of the canonical directory that the copy
+    no longer has was deleted from the copy, so the session might have verified code that ground
+    truth will not see.
 
     The exception is a file whose canonical copy is the canonical source file itself, such as the
     target `foo_impl.c` of a canonical source file `foo.c -> foo_impl.c`. Merges of other sessions
     write that file, so it is compared to `fork_base` instead.
+
+    A symbolic link in the copy that leads back to a directory enclosing it, such as `a -> .`, is
+    not followed; it is reported as added, unless the canonical directory has the same cycle.
 
     Args:
         session_file (Path): The session's private copy of the source file.
@@ -104,22 +118,87 @@ def find_stray_files(session_file: Path, canonical_file: Path, fork_base: bytes)
         fork_base (bytes): The contents of `canonical_file` when the session copy was made.
 
     Returns:
-        list[str]: Relative paths tagged `added:` or `modified:`, in sorted order.
+        list[str]: Relative paths tagged `added:`, `modified:` or `deleted:`, in sorted order.
     """
     stray: list[str] = []
     session_dir = session_file.parent
     canonical_dir = canonical_file.parent
-    for path in sorted(session_dir.rglob("*")):
-        if not path.is_file() or path == session_file:
+    session_relative = session_file.relative_to(session_dir)
+    session_files, session_cycles = _snapshot_files(session_dir)
+    canonical_files, canonical_cycles = _snapshot_files(canonical_dir)
+    stray.extend(f"added:{relative}" for relative in session_cycles - canonical_cycles)
+    for relative in sorted(session_files):
+        if relative == session_relative:
             continue
-        if SNAPSHOT_IGNORE(str(path.parent), [path.name]):
-            continue
-        relative = path.relative_to(session_dir)
+        path = session_dir / relative
         original = canonical_dir / relative
         if not original.is_file():
             stray.append(f"added:{relative}")
-        elif path.read_bytes() != (
-            fork_base if original.samefile(canonical_file) else original.read_bytes()
+        elif (
+            path.read_bytes() != fork_base
+            if original.samefile(canonical_file)
+            else not filecmp.cmp(original, path, shallow=False)
         ):
             stray.append(f"modified:{relative}")
-    return stray
+    stray.extend(
+        f"deleted:{relative}"
+        for relative in sorted(canonical_files)
+        if relative != session_relative and not (session_dir / relative).is_file()
+    )
+    return sorted(stray, key=lambda entry: entry.partition(":")[2])
+
+
+def _snapshot_files(directory: Path) -> tuple[list[Path], set[Path]]:
+    """Return the files under `directory` that a snapshot copies, and the cyclic directory links.
+
+    A file is left out when `SNAPSHOT_IGNORE` leaves out its name or the name of any directory
+    between `directory` and it, as `shutil.copytree` does when it copies a snapshot. Like
+    `shutil.copytree`, this follows symbolic links to directories, and it does not descend into a
+    directory that `SNAPSHOT_IGNORE` leaves out.
+
+    Unlike `shutil.copytree`, it does not descend into a directory that is the same directory as
+    one enclosing it on the current path, such as the target of a link `a -> .`; `os.walk` does not
+    detect such cycles, and following them could enumerate files without bound.
+
+    Args:
+        directory (Path): A source directory or a session's copy of one.
+
+    Returns:
+        tuple[list[Path], set[Path]]: The relative paths of the files, in no particular order, and
+            the relative paths of the directories not descended into because they would close a
+            cycle.
+    """
+    files: list[Path] = []
+    cycles: set[Path] = set()
+    root = directory.stat()
+    # For each directory still to be visited, the identities of it and the directories enclosing
+    # it on its path from `directory`.
+    ancestors: dict[Path, frozenset[tuple[int, int]]] = {
+        directory: frozenset({(root.st_dev, root.st_ino)})
+    }
+    for dirpath, dirnames, filenames in os.walk(directory, followlinks=True):
+        parent = Path(dirpath)
+        enclosing = ancestors.pop(parent)
+        ignored = SNAPSHOT_IGNORE(dirpath, [*dirnames, *filenames])
+        kept = []
+        for name in dirnames:
+            if name in ignored:
+                continue
+            child = parent / name
+            try:
+                status = child.stat()
+            except OSError:
+                continue
+            identity = (status.st_dev, status.st_ino)
+            if identity in enclosing:
+                cycles.add(child.relative_to(directory))
+                continue
+            ancestors[child] = enclosing | {identity}
+            kept.append(name)
+        dirnames[:] = kept
+        files.extend(
+            (parent / name).relative_to(directory)
+            for name in filenames
+            if name not in ignored and (parent / name).is_file()
+        )
+    return files, cycles

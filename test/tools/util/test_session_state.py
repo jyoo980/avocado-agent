@@ -7,11 +7,105 @@ import pytest
 
 from tools.run_cbmc import VACUOUS_VERDICT
 from tools.util.session_state import (
+    MERGE_STAGING_SUFFIX,
+    SNAPSHOT_IGNORE,
     find_stray_files,
     is_vacuous_status,
     rechecked_on_change,
     vacuous_status,
 )
+
+
+def _canonical_and_copy(tmp_path: Path) -> tuple[Path, Path]:
+    canonical = tmp_path / "canonical" / "src"
+    canonical.mkdir(parents=True)
+    (canonical / "f.c").write_text("int f(void) { return 0; }\n")
+    (canonical / "f.h").write_text("int f(void);\n")
+    (canonical / "sub").mkdir()
+    (canonical / "sub" / "g.h").write_text("int g(void);\n")
+    copy = tmp_path / "session" / "src"
+    shutil.copytree(canonical, copy, ignore=SNAPSHOT_IGNORE)
+    return canonical, copy / "f.c"
+
+
+def test_an_unchanged_copy_has_no_stray_files(tmp_path: Path) -> None:
+    canonical, session_file = _canonical_and_copy(tmp_path)
+    session_file.write_text("int f(void)\n__CPROVER_requires(1)\n{ return 0; }\n")
+    canonical_file = canonical / "f.c"
+    assert find_stray_files(session_file, canonical_file, canonical_file.read_bytes()) == []
+
+
+def test_added_modified_and_deleted_files_are_stray(tmp_path: Path) -> None:
+    canonical, session_file = _canonical_and_copy(tmp_path)
+    copy = session_file.parent
+    (copy / "new.c").write_text("int h;\n")
+    (copy / "f.h").write_text("int f(void); int x;\n")
+    (copy / "sub" / "g.h").unlink()
+    canonical_file = canonical / "f.c"
+    assert find_stray_files(session_file, canonical_file, canonical_file.read_bytes()) == [
+        "modified:f.h",
+        "added:new.c",
+        "deleted:sub/g.h",
+    ]
+
+
+def test_files_inside_an_ignored_directory_are_not_stray(tmp_path: Path) -> None:
+    canonical, session_file = _canonical_and_copy(tmp_path)
+    git = session_file.parent / ".git"
+    git.mkdir()
+    (git / "config").write_text("[core]\n")
+    (canonical / ".git").mkdir()
+    (canonical / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    canonical_file = canonical / "f.c"
+    assert find_stray_files(session_file, canonical_file, canonical_file.read_bytes()) == []
+
+
+def test_a_file_deleted_beneath_a_symlinked_directory_is_stray(tmp_path: Path) -> None:
+    """The snapshot copies a symlinked directory's files, so deleting one from the copy counts."""
+    canonical = tmp_path / "canonical" / "src"
+    canonical.mkdir(parents=True)
+    (canonical / "f.c").write_text("int f(void) { return 0; }\n")
+    real_include = tmp_path / "canonical" / "real_include"
+    real_include.mkdir()
+    (real_include / "types.h").write_text("typedef int t;\n")
+    try:
+        (canonical / "include").symlink_to(real_include, target_is_directory=True)
+    except OSError as e:
+        pytest.skip(f"cannot create symlinks: {e}")
+    copy = tmp_path / "session" / "src"
+    shutil.copytree(canonical, copy, ignore=SNAPSHOT_IGNORE)
+    session_file = copy / "f.c"
+    canonical_file = canonical / "f.c"
+    assert find_stray_files(session_file, canonical_file, canonical_file.read_bytes()) == []
+    (copy / "include" / "types.h").unlink()
+    assert find_stray_files(session_file, canonical_file, canonical_file.read_bytes()) == [
+        "deleted:include/types.h"
+    ]
+
+
+def test_a_symlink_cycle_in_the_copy_is_added_and_not_followed(tmp_path: Path) -> None:
+    """Links back to an enclosing directory are reported once, not walked without bound."""
+    canonical, session_file = _canonical_and_copy(tmp_path)
+    copy = session_file.parent
+    try:
+        (copy / "a").symlink_to(".", target_is_directory=True)
+        (copy / "b").symlink_to(".", target_is_directory=True)
+        (copy / "sub" / "up").symlink_to("..", target_is_directory=True)
+    except OSError as e:
+        pytest.skip(f"cannot create symlinks: {e}")
+    canonical_file = canonical / "f.c"
+    assert find_stray_files(session_file, canonical_file, canonical_file.read_bytes()) == [
+        "added:a",
+        "added:b",
+        "added:sub/up",
+    ]
+
+
+def test_the_staging_file_of_a_merge_is_not_a_deleted_file(tmp_path: Path) -> None:
+    canonical, session_file = _canonical_and_copy(tmp_path)
+    (canonical / f"f.c{MERGE_STAGING_SUFFIX}").write_text("int f(void) { return 0; }\n")
+    canonical_file = canonical / "f.c"
+    assert find_stray_files(session_file, canonical_file, canonical_file.read_bytes()) == []
 
 
 def test_vacuous_status_carries_the_kind_of_vacuity_when_known() -> None:
