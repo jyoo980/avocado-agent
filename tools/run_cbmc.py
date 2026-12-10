@@ -1571,6 +1571,8 @@ def run_goto_cc(
             `_GOTO_CC_TIMEOUT_SEC` seconds.
     """
     if cwd is not None:
+        # As in `run_cbmc`, a symlinked source file is not followed, so a quoted `#include` is
+        # looked up in the directory that contains the symlink.
         file_path = str(resolve_parent(file_path))
         include_dirs = [str(Path(d).resolve()) for d in include_dirs or []]
     compilation_command = _get_goto_cc_command(function, file_path, include_dirs=include_dirs)

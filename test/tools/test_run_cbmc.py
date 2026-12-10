@@ -34,7 +34,6 @@ from tools.run_cbmc import (
     compile_with_goto_cc,
     max_concurrent_subprocesses,
     run_cbmc,
-    run_goto_cc,
     run_shell_command,
 )
 from tools.util.mutation import MutantVerificationResult, MutationScore, _MAX_MUTATION_SECTION_CHARS, _print_mutation_progress, get_mutation_testing_results_for_client
@@ -515,7 +514,7 @@ def test_run_cbmc_compiles_a_symlinked_source_with_the_headers_beside_the_symlin
     assert result.failed_step is not CbmcStep.GOTO_CC, result.response
 
 
-def test_run_goto_cc_in_another_directory_uses_the_headers_beside_a_symlinked_source(
+def test_compile_with_goto_cc_in_another_directory_keeps_the_headers_beside_a_symlink(
     tmp_path: Path,
 ) -> None:
     # The target of the symlink has no `seven.h` beside it; the symlink does.
@@ -530,11 +529,9 @@ def test_run_goto_cc_in_another_directory_uses_the_headers_beside_a_symlinked_so
         src.symlink_to(target)
     except OSError as e:
         pytest.skip(f"cannot create symlinks: {e}")
-    scratch = tmp_path / "scratch"
-    scratch.mkdir()
-    result = run_goto_cc("seven", str(src), cwd=str(scratch))
-    assert result is not None
-    assert result.returncode == 0, result.stderr
+    work_dir = tmp_path / "cwd"
+    work_dir.mkdir()
+    assert compile_with_goto_cc("seven", str(src), cwd=str(work_dir)) == 0
 
 
 def test_a_result_records_the_pipeline_variant_that_produced_it(
