@@ -1285,6 +1285,19 @@ def test_a_resumed_run_recalls_why_functions_were_not_verified(tmp_path: Path) -
     }
 
 
+def test_a_resumed_run_recalls_which_tool_logs_it_does_not_write_to(tmp_path: Path) -> None:
+    log = tmp_path / "run.jsonl"
+    assert avocado_verify._unmirrored_log_suffixes(log) == set()
+    _append_jsonl(log, {"function": "swap", "outcome": "VERIFIED", "cbmc": {"verdict": "PASS"}})
+    suffix = avocado_verify.MUTATION_FEEDBACK_LOG_SUFFIX
+    _append_jsonl(
+        log, {"type": avocado_verify._UNMIRRORED_LOGS_RECORD_TYPE, "suffixes": [suffix, 3]}
+    )
+    assert avocado_verify._unmirrored_log_suffixes(log) == {suffix}
+    # The record is not mistaken for a function's result.
+    assert avocado_verify._get_processed_functions(log) == {"swap"}
+
+
 def test_a_vacuous_proof_counts_as_verified_in_the_final_tally_only() -> None:
     vacuous = _vacuous_cbmc("partition")
     assert not vacuous.is_function_verified
