@@ -55,6 +55,7 @@ from tools.run_cbmc import (
     list_compiled_functions,
 )
 from tools.run_cbmc_and_mutation_testing import (
+    MUTATION_FEEDBACK_LOG_SUFFIX,
     VERIFICATION_ATTEMPTS_LOG_SUFFIX,
     verify_function,
 )
@@ -149,6 +150,15 @@ _CANONICAL_LOCK = threading.Lock()
 
 # Serialises appends to the run log and the canonical-side attempts log from worker threads.
 _RUN_LOG_LOCK = threading.Lock()
+
+# Suffixes of the canonical-side tool logs that `_mirror_tool_logs` appends to. `main` removes a
+# suffix when a fresh run cannot clear the old log, so this run's records are not mixed with old
+# ones, and records the removal in the run log so that a resumed run removes the suffix too. It is
+# changed only before any session starts.
+_MIRRORED_LOG_SUFFIXES = [VERIFICATION_ATTEMPTS_LOG_SUFFIX, MUTATION_FEEDBACK_LOG_SUFFIX]
+
+# The `"type"` of the run-log record that lists the suffixes removed from `_MIRRORED_LOG_SUFFIXES`.
+_UNMIRRORED_LOGS_RECORD_TYPE = "unmirrored_logs"
 
 # Sets the max number of times a session is re-run when it initially ends without a verification
 # attempt (i.e., a CBMC execution). A session that fails with a non-timeout error does not count
@@ -406,14 +416,35 @@ def main() -> None:
             logger.error(f"No resume log at: {log_path}")
             sys.exit(1)
         already_done = _get_processed_functions(log_path)
+        for suffix in _unmirrored_log_suffixes(log_path):
+            if suffix in _MIRRORED_LOG_SUFFIXES:
+                _MIRRORED_LOG_SUFFIXES.remove(suffix)
     else:
         log_path = file_path.with_name(f"{file_path.stem}-avocado-verify.jsonl")
         already_done = set()
         log_path.write_text("", encoding="utf-8")  # Fresh run: truncate any prior log.
-        attempts_log_path = file_path.with_name(
-            f"{file_path.stem}{VERIFICATION_ATTEMPTS_LOG_SUFFIX}"
-        )
-        attempts_log_path.write_text("", encoding="utf-8")  # Scope the attempts log to this run.
+        # Scope the canonical-side logs that `_mirror_tool_logs` appends to to this run.
+        # They are only for post-hoc analysis, so failing to clear one does not stop the run; that
+        # log is then not mirrored to.
+        unmirrored: list[str] = []
+        for suffix in list(_MIRRORED_LOG_SUFFIXES):
+            tool_log = file_path.with_name(f"{file_path.stem}{suffix}")
+            try:
+                tool_log.write_text("", encoding="utf-8")
+            except OSError as e:
+                logger.warning(f"Cannot clear {tool_log} ({e}); not writing to it in this run")
+                _MIRRORED_LOG_SUFFIXES.remove(suffix)
+                unmirrored.append(suffix)
+        if unmirrored:
+            # Lets a `--resume-from` run that continues this one not write to those logs either.
+            _append_jsonl(
+                log_path,
+                {
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    "type": _UNMIRRORED_LOGS_RECORD_TYPE,
+                    "suffixes": unmirrored,
+                },
+            )
 
     # Functions the preprocessor removes cannot be verified and are never really called, so they
     # get no session and are taken out of every other function's callees.
@@ -1367,16 +1398,17 @@ def _report_stray_edits(session: _Session, canonical_file: Path) -> list[str]:
 def _mirror_tool_logs(session: _Session, canonical_file: Path) -> None:
     """Append the logs `avocado-run-cbmc` wrote beside the session copy to the canonical-side logs.
 
-    That is the verification-attempts log. The harness itself reads attempts from the session copy;
-    the canonical-side logs are kept for post-hoc analysis of a run, where readers expect one log
-    beside the source file and the session copy is gone. Failures to read or write are swallowed so
-    logging never affects a run.
+    Those are the verification-attempts log and the mutation-feedback log (the kill score of each
+    passing attempt). The harness itself reads attempts from the session copy; the canonical-side
+    logs are kept for post-hoc analysis of a run, where readers expect one log beside the source
+    file and the session copy is gone. Failures to read or write are swallowed so logging never
+    affects a run.
 
     Args:
         session (_Session): The finished session.
         canonical_file (Path): Absolute path to the canonical source file.
     """
-    for suffix in (VERIFICATION_ATTEMPTS_LOG_SUFFIX,):
+    for suffix in _MIRRORED_LOG_SUFFIXES:
         source_log = session.file.with_name(f"{session.file.stem}{suffix}")
         target_log = canonical_file.with_name(f"{canonical_file.stem}{suffix}")
         try:
@@ -1774,10 +1806,11 @@ def _object_field(record: dict[str, object], key: str) -> dict[str, Any]:
 def _read_function_verdicts(log_path: Path) -> dict[str, tuple[str, str]]:
     """Return the last recorded outcome and ground-truth verdict of each function in the run log.
 
-    Reads `<stem>-avocado-verify.jsonl`, ignoring blank/malformed lines and the terminal
-    run-summary record (identified by a `"type"` key). Later records win, so each entry reflects
-    the function's most recent attempt, including a later merge's re-verification of it
-    (`reverified`). Never raises; a missing log yields an empty map.
+    Reads `<stem>-avocado-verify.jsonl`, ignoring blank/malformed lines and the records that are
+    not per-function results, such as the terminal run summary (identified by a `"type"` key).
+    Later records win, so each entry reflects the function's most recent attempt, including a
+    later merge's re-verification of it (`reverified`). Never raises; a missing log yields an
+    empty map.
 
     Args:
         log_path (Path): Path to the `<stem>-avocado-verify.jsonl` run log.
@@ -1789,7 +1822,7 @@ def _read_function_verdicts(log_path: Path) -> dict[str, tuple[str, str]]:
     """
     verdicts: dict[str, tuple[str, str]] = {}
     for record in _read_jsonl_records(log_path):
-        if "type" in record:  # terminal run-summary record, not a per-function result
+        if "type" in record:  # such as the run summary; not a per-function result
             continue
         function = record.get("function")
         outcome = record.get("outcome")
@@ -1829,6 +1862,29 @@ def _read_function_outcomes(log_path: Path) -> dict[str, str]:
     return {
         function: outcome for function, (outcome, _) in _read_function_verdicts(log_path).items()
     }
+
+
+def _unmirrored_log_suffixes(log_path: Path) -> set[str]:
+    """Return the suffixes of the canonical-side tool logs that the run does not write to.
+
+    They are those of the logs that the run could not clear when it started fresh, as listed in
+    the run log's `_UNMIRRORED_LOGS_RECORD_TYPE` records. Never raises; a missing log yields an
+    empty set.
+
+    Args:
+        log_path (Path): Path to the `<stem>-avocado-verify.jsonl` run log.
+
+    Returns:
+        set[str]: Suffixes, such as `VERIFICATION_ATTEMPTS_LOG_SUFFIX`, of the logs not written to.
+    """
+    suffixes: set[str] = set()
+    for record in _read_jsonl_records(log_path):
+        if record.get("type") != _UNMIRRORED_LOGS_RECORD_TYPE:
+            continue
+        recorded = record.get("suffixes")
+        if isinstance(recorded, list):
+            suffixes.update(suffix for suffix in recorded if isinstance(suffix, str))
+    return suffixes
 
 
 def _get_processed_functions(log_path: Path) -> set[str]:
