@@ -1085,12 +1085,19 @@ def test_the_tools_logs_are_mirrored_beside_the_canonical_file(tmp_path: Path) -
     session = _fork_session("swap", canonical)
     try:
         _log_attempts(session.file, "swap")
+        feedback = session.file.with_name("quicksort-mutation-feedback.jsonl")
+        feedback.write_text(json.dumps({"function": "swap", "kill_score": 0.5}) + "\n")
         avocado_verify._mirror_tool_logs(session, canonical)
         avocado_verify._mirror_tool_logs(session, canonical)
     finally:
         shutil.rmtree(session.directory, ignore_errors=True)
     attempts = canonical.with_name("quicksort-verification-attempts.jsonl")
+    mirrored = canonical.with_name("quicksort-mutation-feedback.jsonl")
     assert len(attempts.read_text().splitlines()) == 4
+    assert [json.loads(line)["kill_score"] for line in mirrored.read_text().splitlines()] == [
+        0.5,
+        0.5,
+    ]
 
 
 def test_run_claude_names_the_session_so_a_timed_out_one_can_be_found(monkeypatch) -> None:
@@ -1276,6 +1283,19 @@ def test_a_resumed_run_recalls_why_functions_were_not_verified(tmp_path: Path) -
         "partition": "CBMC_FAILED",
         "other": "CLAUDE_TIMED_OUT",
     }
+
+
+def test_a_resumed_run_recalls_which_tool_logs_it_does_not_write_to(tmp_path: Path) -> None:
+    log = tmp_path / "run.jsonl"
+    assert avocado_verify._unmirrored_log_suffixes(log) == set()
+    _append_jsonl(log, {"function": "swap", "outcome": "VERIFIED", "cbmc": {"verdict": "PASS"}})
+    suffix = avocado_verify.MUTATION_FEEDBACK_LOG_SUFFIX
+    _append_jsonl(
+        log, {"type": avocado_verify._UNMIRRORED_LOGS_RECORD_TYPE, "suffixes": [suffix, 3]}
+    )
+    assert avocado_verify._unmirrored_log_suffixes(log) == {suffix}
+    # The record is not mistaken for a function's result.
+    assert avocado_verify._get_processed_functions(log) == {"swap"}
 
 
 def test_a_vacuous_proof_counts_as_verified_in_the_final_tally_only() -> None:
