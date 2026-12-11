@@ -402,8 +402,11 @@ def generate_mutants_and_compute_score(
             # The pool is shared with other functions, so it is not shut down. Only the futures
             # that could not be cancelled are waited for: `wait` does not treat a cancelled future
             # as done until a worker dequeues it, which could be after other functions' queued
-            # mutants have run.
-            wait([future for future in future_to_index if not future.cancel()])
+            # mutants have run. An interrupt during this wait is deferred until the drain finishes,
+            # so the mutant files are never removed while a run is still using them.
+            _wait_deferring_interrupts(
+                [future for future in future_to_index if not future.cancel()]
+            )
     finally:
         if not keep_artifacts:
             for path in paths_to_mutants:
@@ -414,6 +417,31 @@ def generate_mutants_and_compute_score(
     results = [vresult for vresult in mutant_vresults if vresult is not None]
     # Results are reported under the fully resolved path, as are clause-redundancy results.
     return _aggregate_mutation_score(results, str(source_path.resolve()), target_function)
+
+
+def _wait_deferring_interrupts(futures: list[Future[MutantVerificationResult]]) -> None:
+    """Wait until every future in `futures` is done, even if interrupted meanwhile.
+
+    A `KeyboardInterrupt` that arrives during the wait does not end it; once every future is done,
+    the first such interrupt is re-raised.
+
+    Args:
+        futures (list[Future[MutantVerificationResult]]): The futures to wait for.
+
+    Raises:
+        KeyboardInterrupt: If one arrived during the wait.
+    """
+    interrupt: KeyboardInterrupt | None = None
+    while True:
+        try:
+            wait(futures)
+        except KeyboardInterrupt as exc:
+            if interrupt is None:
+                interrupt = exc
+            continue
+        break
+    if interrupt is not None:
+        raise interrupt
 
 
 def _shared_mutant_executor() -> ThreadPoolExecutor:
