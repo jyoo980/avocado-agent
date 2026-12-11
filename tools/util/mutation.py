@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import json
 import sys
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass, field
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 
 from loguru import logger
@@ -54,10 +55,13 @@ _VERIFICATION_FAILURE_RETURNCODE = 10
 # output is capped, dropping trailing survivors behind an explicit omission marker.
 _MAX_MUTATION_SECTION_CHARS = 50_000
 
-# Mutants are verified concurrently by worker threads (see `_mutation_worker_count`). Each worker
-# drives a full CBMC pipeline; the shared subprocess cap in `tools.run_cbmc`
+# Mutants are verified concurrently by the worker threads of one process-wide pool (see
+# `_shared_mutant_executor`), which is shared by every function whose mutants are being verified,
+# so scoring several functions at once never creates more mutant threads than the subprocess cap.
+# Each worker drives a full CBMC pipeline; the shared subprocess cap in `tools.run_cbmc`
 # (`AVOCADO_MAX_CONCURRENT_CBMC`) bounds how many of those pipelines can actually be running at
 # once, so lower that if mutation runs exhaust RAM.
+_mutant_executor_lock = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -361,24 +365,48 @@ def generate_mutants_and_compute_score(
         # slotted back into original mutant order so survivor diffs render deterministically
         # downstream. stderr (not stdout) is used so progress never contaminates the kill-score
         # result.
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            future_to_index = {
-                executor.submit(
-                    _verify_mutant, path, mutant, include_dirs, call_graph, mutant_timeout_sec
-                ): index
-                for index, (path, mutant) in enumerate(paths_to_mutants.items())
-            }
-            try:
-                for done, future in enumerate(as_completed(future_to_index), start=1):
-                    mutant_vresults[future_to_index[future]] = future.result()
-                    _print_mutation_progress(
-                        done, total, [r for r in mutant_vresults if r is not None]
+        executor = _shared_mutant_executor()
+        future_to_index: dict[Future[MutantVerificationResult], int] = {}
+        try:
+            # Submit inside the `try` so that, if a submission fails partway through (or is
+            # interrupted), the `finally` below still cancels and waits for those already submitted
+            # before their mutant files are removed.
+            for index, (path, mutant) in enumerate(paths_to_mutants.items()):
+                # `submit` can queue the task and then raise (when it fails to start a worker
+                # thread), leaving a task that an existing worker may run but whose future is
+                # never returned, so the cleanup below could not wait for it. The gate keeps the
+                # task from touching its mutant file until its future is recorded; if that never
+                # happens, the `finally` closes the gate and the task does nothing.
+                gate = _SubmissionGate()
+                try:
+                    future = executor.submit(
+                        _verify_mutant_when_permitted,
+                        gate,
+                        path,
+                        mutant,
+                        include_dirs,
+                        call_graph,
+                        mutant_timeout_sec,
                     )
-            finally:
-                # If we exit early (an unexpected error or a Ctrl-C), stop launching mutants that
-                # haven't started yet rather than kicking off more 10-minute CBMC runs; the `with`
-                # block still waits for any in-flight runs to drain.
-                executor.shutdown(cancel_futures=True)
+                    future_to_index[future] = index
+                    gate.open()
+                finally:
+                    gate.close()
+            for done, future in enumerate(as_completed(future_to_index), start=1):
+                mutant_vresults[future_to_index[future]] = future.result()
+                _print_mutation_progress(done, total, [r for r in mutant_vresults if r is not None])
+        finally:
+            # If we exit early (an unexpected error or a Ctrl-C), stop launching this function's
+            # mutants that haven't started yet rather than kicking off more 10-minute CBMC runs,
+            # then wait for its in-flight runs to drain before their mutant files are removed.
+            # The pool is shared with other functions, so it is not shut down. Only the futures
+            # that could not be cancelled are waited for: `wait` does not treat a cancelled future
+            # as done until a worker dequeues it, which could be after other functions' queued
+            # mutants have run. An interrupt during this wait is deferred until the drain finishes,
+            # so the mutant files are never removed while a run is still using them.
+            _wait_deferring_interrupts(
+                [future for future in future_to_index if not future.cancel()]
+            )
     finally:
         if not keep_artifacts:
             for path in paths_to_mutants:
@@ -391,13 +419,65 @@ def generate_mutants_and_compute_score(
     return _aggregate_mutation_score(results, str(source_path.resolve()), target_function)
 
 
-def _mutation_worker_count(num_mutants: int) -> int:
-    """Return how many mutants to verify concurrently.
+def _wait_deferring_interrupts(futures: list[Future[MutantVerificationResult]]) -> None:
+    """Wait until every future in `futures` is done, even if interrupted meanwhile.
 
-    Bounded by the shared subprocess cap in `tools.run_cbmc` (more workers than that could
-    only wait for a subprocess slot, while each holds its own mutant file) and by the number of
-    mutants, and never below 1 (a `ThreadPoolExecutor` requires a positive worker count, even when
-    there are no mutants to run).
+    A `KeyboardInterrupt` that arrives during the wait does not end it; once every future is done,
+    the first such interrupt is re-raised.
+
+    Args:
+        futures (list[Future[MutantVerificationResult]]): The futures to wait for.
+
+    Raises:
+        KeyboardInterrupt: If one arrived during the wait.
+    """
+    interrupt: KeyboardInterrupt | None = None
+    while True:
+        try:
+            wait(futures)
+        except KeyboardInterrupt as exc:
+            if interrupt is None:
+                interrupt = exc
+            continue
+        break
+    if interrupt is not None:
+        raise interrupt
+
+
+def _shared_mutant_executor() -> ThreadPoolExecutor:
+    """Return the process-wide pool in which mutants are verified, creating it on first use.
+
+    The pool has `max_concurrent_subprocesses()` workers: more could only wait for a subprocess
+    slot, while each holds its own mutant file. Sharing one pool bounds the total number of mutant
+    threads even when several functions are mutation tested at once.
+
+    Returns:
+        ThreadPoolExecutor: The shared pool. It is never shut down; its idle workers are joined at
+            interpreter exit.
+    """
+    # `cache` alone could run its function twice in concurrent first calls, creating two pools.
+    with _mutant_executor_lock:
+        return _create_mutant_executor()
+
+
+@cache
+def _create_mutant_executor() -> ThreadPoolExecutor:
+    """Create the pool returned by `_shared_mutant_executor`, which serializes calls to this.
+
+    Returns:
+        ThreadPoolExecutor: A pool with `max_concurrent_subprocesses()` workers.
+    """
+    return ThreadPoolExecutor(
+        max_workers=max_concurrent_subprocesses(), thread_name_prefix="mutant"
+    )
+
+
+def _mutation_worker_count(num_mutants: int) -> int:
+    """Return how many of a function's mutants can be verified concurrently.
+
+    Bounded by the size of the shared mutant pool, which is the subprocess cap in `tools.run_cbmc`
+    (more workers than that could only wait for a subprocess slot, while each holds its own mutant
+    file), and by the number of mutants, and never below 1.
 
     Args:
         num_mutants (int): The total number of mutants to verify.
@@ -474,6 +554,67 @@ def _aggregate_mutation_score(
         kill_score=round(kill_rate, 4),
         results=mutant_vresults,
     )
+
+
+class _SubmissionGate:
+    """Decide whether a submitted mutant task may run, once its submitter has recorded its future.
+
+    The submitter calls `open` once the task's future is recorded, and then `close`
+    unconditionally; `close` after `open` has no effect. The task calls `wait`, which blocks
+    until one of them has been called.
+    """
+
+    def __init__(self) -> None:
+        """Create a gate on which neither `open` nor `close` has been called."""
+        self._decided = threading.Event()
+        self._may_run = False
+
+    def open(self) -> None:
+        """Permit the task to run."""
+        self._may_run = True
+        self._decided.set()
+
+    def close(self) -> None:
+        """Forbid the task to run, unless `open` has already been called."""
+        self._decided.set()
+
+    def wait(self) -> bool:
+        """Wait until `open` or `close` has been called.
+
+        Returns:
+            bool: True iff the task may run.
+        """
+        self._decided.wait()
+        return self._may_run
+
+
+def _verify_mutant_when_permitted(
+    gate: _SubmissionGate,
+    mutant_path: Path,
+    mutant: Mutant,
+    include_dirs: list[str] | None,
+    call_graph: CallGraph,
+    timeout_sec: int,
+) -> MutantVerificationResult:
+    """Call `_verify_mutant` once `gate` permits it.
+
+    Args:
+        gate (_SubmissionGate): Decides whether the mutant may be verified.
+        mutant_path (Path): The file that holds the mutated source.
+        mutant (Mutant): The mutant.
+        include_dirs (list[str] | None): Include directories, which are forwarded to `run_cbmc()`.
+        call_graph (CallGraph): The original function's call graph.
+        timeout_sec (int): Per-subprocess CBMC timeout for this mutant's pipeline.
+
+    Returns:
+        MutantVerificationResult: The result of verifying the mutant.
+
+    Raises:
+        CancelledError: If `gate` forbids verifying the mutant, whose file may already be gone.
+    """
+    if not gate.wait():
+        raise CancelledError
+    return _verify_mutant(mutant_path, mutant, include_dirs, call_graph, timeout_sec)
 
 
 def _verify_mutant(
